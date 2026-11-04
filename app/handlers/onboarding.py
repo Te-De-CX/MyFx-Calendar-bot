@@ -1,0 +1,301 @@
+import logging
+
+from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
+from aiogram.types import CallbackQuery, Message
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.constants import ALL_CURRENCIES, ALL_INSTRUMENTS, CURRENCY_LABEL, INSTRUMENT_LABEL
+from app.db.models import User
+from app.keyboards.inline import (
+    MultiSelectSpec, Option, filter_mode_menu, render_multiselect, render_multiselect_text,
+)
+from app.keyboards.reply import main_menu
+
+log = logging.getLogger(__name__)
+router = Router(name="onboarding")
+
+# ------------------------------------------------------------------ specs
+IMPACT_SPEC = MultiSelectSpec(
+    key="imp",
+    title="📊 News Impact",
+    subtitle="Which impact levels do you want to receive?",
+    columns=1,
+    options=[
+        Option("high", "🔴 High Impact"),
+        Option("medium", "🟠 Medium Impact"),
+        Option("low", "🟢 Low Impact"),
+    ],
+)
+
+CURRENCY_SPEC = MultiSelectSpec(
+    key="cur",
+    title="💱 Currencies",
+    subtitle="Select the currencies you trade.",
+    columns=3,
+    allow_all=True,
+    options=[Option(code, CURRENCY_LABEL[code]) for code in ALL_CURRENCIES],
+)
+
+INSTRUMENT_SPEC = MultiSelectSpec(
+    key="ins",
+    title="📈 Instruments",
+    subtitle="Select the markets you trade.",
+    columns=2,
+    options=[Option(sym, INSTRUMENT_LABEL[sym]) for sym in ALL_INSTRUMENTS],
+)
+
+TIMING_SPEC = MultiSelectSpec(
+    key="tim",
+    title="⏰ Alert Timing",
+    subtitle="When should we alert you? Pick as many as you like.",
+    columns=1,
+    options=[
+        Option("1h", "1 hour before"),
+        Option("30m", "30 minutes before"),
+        Option("15m", "15 minutes before"),
+        Option("5m", "5 minutes before"),
+        Option("release", "At release"),
+    ],
+)
+
+SESSION_SPEC = MultiSelectSpec(
+    key="ses",
+    title="🌍 Trading Sessions",
+    subtitle="Which session opens should we announce?",
+    columns=1,
+    options=[
+        Option("sydney", "🇦🇺 Sydney"),
+        Option("tokyo", "🇯🇵 Tokyo"),
+        Option("london", "🇬🇧 London"),
+        Option("new_york", "🇺🇸 New York"),
+    ],
+)
+
+SPECS: dict[str, MultiSelectSpec] = {
+    s.key: s for s in (IMPACT_SPEC, CURRENCY_SPEC, INSTRUMENT_SPEC, TIMING_SPEC, SESSION_SPEC)
+}
+
+FIELD_ATTR = {
+    "imp": None,
+    "cur": ("currencies", True),
+    "ins": ("instruments", True),
+    "tim": None,
+    "ses": None,
+}
+
+IMPACT_ATTR = {"high": "high_impact", "medium": "medium_impact", "low": "low_impact"}
+TIMING_ATTR = {
+    "1h": "alert_1h", "30m": "alert_30m", "15m": "alert_15m",
+    "5m": "alert_5m", "release": "alert_release",
+}
+SESSION_ATTR = {
+    "sydney": "session_sydney", "tokyo": "session_tokyo",
+    "london": "session_london", "new_york": "session_new_york",
+}
+
+
+# ------------------------------------------------------------------ entry
+@router.callback_query(F.data == "onb:start")
+async def begin(call: CallbackQuery, session: AsyncSession, user: User) -> None:
+    try:
+        await call.answer()
+    except TelegramNetworkError:
+        pass  # transient network blip — continue regardless
+    await _show(call, session, user, IMPACT_SPEC)
+    user.onboarding_step = "imp"
+    await session.commit()
+
+
+@router.callback_query(F.data.startswith("onb:mode:"))
+async def choose_filter_mode(call: CallbackQuery, session: AsyncSession, user: User) -> None:
+    mode = call.data.split(":")[2]
+    user.preferences.filter_type = mode
+    await session.commit()
+    await call.answer()
+    spec = CURRENCY_SPEC if mode == "currency" else INSTRUMENT_SPEC
+    await _show(call, session, user, spec)
+
+
+# ------------------------------------------------------------------ engine
+@router.callback_query(F.data.startswith("ms:"))
+async def handle_multiselect(call: CallbackQuery, session: AsyncSession, user: User) -> None:
+    _, field, value = call.data.split(":", 2)
+    spec = SPECS.get(field)
+    if spec is None:
+        log.warning("unknown multiselect spec: %r", field)
+        await call.answer("Unknown option", show_alert=False)
+        return
+
+    prefs = user.preferences
+
+    if value == "__done__":
+        await call.answer()
+        await _advance(call, session, user, field)
+        return
+
+    _apply_toggle(prefs, field, value)
+    await session.commit()
+
+    selected = _selected(prefs, field)
+    await call.answer()
+    try:
+        await call.message.edit_text(
+            render_multiselect_text(spec, selected),
+            reply_markup=render_multiselect(spec, selected),
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return
+        raise
+
+
+def _apply_toggle(prefs, field: str, value: str) -> None:
+    if field == "imp":
+        attr = IMPACT_ATTR[value]
+        setattr(prefs, attr, not getattr(prefs, attr))
+        return
+
+    if field == "tim":
+        attr = TIMING_ATTR[value]
+        setattr(prefs, attr, not getattr(prefs, attr))
+        return
+
+    if field == "ses":
+        attr = SESSION_ATTR[value]
+        setattr(prefs, attr, not getattr(prefs, attr))
+        return
+
+    attr, _ = FIELD_ATTR[field]
+    current = set(getattr(prefs, attr) or [])
+
+    if value == "__all__":
+        current = set() if current else {"__all__"}
+    elif "__all__" in current:
+        current.discard("__all__")
+        current.add(value)
+    elif value in current:
+        current.discard(value)
+    else:
+        current.add(value)
+
+    setattr(prefs, attr, sorted(current))
+
+
+def _selected(prefs, field: str) -> set[str]:
+    if field == "imp":
+        return {v for v, a in IMPACT_ATTR.items() if getattr(prefs, a)}
+    if field == "tim":
+        return {v for v, a in TIMING_ATTR.items() if getattr(prefs, a)}
+    if field == "ses":
+        return {v for v, a in SESSION_ATTR.items() if getattr(prefs, a)}
+    attr, _ = FIELD_ATTR[field]
+    return set(getattr(prefs, attr) or [])
+
+
+# ------------------------------------------------------------------ flow
+async def _show(call: CallbackQuery, session, user: User, spec: MultiSelectSpec) -> None:
+    selected = _selected(user.preferences, spec.key)
+    text = render_multiselect_text(spec, selected)
+    markup = render_multiselect(spec, selected)
+    try:
+        await call.message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return
+        log.warning("edit_text failed in _show, sending new message: %s", exc)
+        await call.message.answer(text, reply_markup=markup)
+
+
+async def _advance(call: CallbackQuery, session, user: User, field: str) -> None:
+    prefs = user.preferences
+
+    # ---- validation (runs for both onboarded and onboarding users) ----
+    if field == "imp":
+        if not any(getattr(prefs, a) for a in IMPACT_ATTR.values()):
+            await call.answer("Pick at least one impact level.", show_alert=True)
+            return
+    elif field in ("cur", "ins"):
+        if field == "cur" and not prefs.currencies:
+            await call.answer("Select at least one currency.", show_alert=True)
+            return
+        if field == "ins" and not prefs.instruments:
+            await call.answer("Select at least one instrument.", show_alert=True)
+            return
+    elif field == "tim":
+        if not any(getattr(prefs, a) for a in TIMING_ATTR.values()):
+            await call.answer("Pick at least one alert timing.", show_alert=True)
+            return
+
+    # ---- branch: onboarded users return to Preferences; onboarding users continue ----
+    if user.is_onboarded:
+        await _return_to_preferences(call, user)
+        return
+
+    if field == "imp":
+        user.onboarding_step = "filter_mode"
+        await session.commit()
+        await call.message.edit_text(
+            "<b>🎯 Personalise your feed</b>\n\n"
+            "Filter by the currencies you trade, or by the instruments you trade. "
+            "You can change this any time.",
+            reply_markup=filter_mode_menu(),
+        )
+        return
+
+    if field in ("cur", "ins"):
+        user.onboarding_step = "tim"
+        await session.commit()
+        await _show(call, session, user, TIMING_SPEC)
+        return
+
+    if field == "tim":
+        user.onboarding_step = "ses"
+        await session.commit()
+        await _show(call, session, user, SESSION_SPEC)
+        return
+
+    if field == "ses":
+        await _finish(call, session, user)
+
+
+async def _return_to_preferences(call: CallbackQuery, user: User) -> None:
+    """Show the Preferences menu — used when an already-onboarded user
+    finishes editing a section. Replaces the multi-select message in place."""
+    from app.handlers.preferences import build_preferences_message
+
+    try:
+        await call.answer("✅ Preferences updated")
+    except Exception:
+        pass  # callback may already have been answered by handle_multiselect
+
+    text, markup = build_preferences_message(user)
+    try:
+        await call.message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return
+        await call.message.answer(text, reply_markup=markup)
+
+
+async def _finish(call: CallbackQuery, session, user: User) -> None:
+    """End of onboarding — hand off to the channel gate.
+
+    Only reachable for non-onboarded users. The guard is defence in depth —
+    _advance already intercepts onboarded users before this is called.
+    """
+    if user.is_onboarded:
+        return
+
+    user.onboarding_step = "gate"
+    await session.commit()
+
+    from app.handlers.gate import show_gate_screen
+
+    await show_gate_screen(call.message, user)
+
+
+# ------------------------------------------------------------------ guard
+@router.message(F.text == "✖️ Cancel")
+async def cancel(message: Message, session: AsyncSession, user: User) -> None:
+    await message.answer("Cancelled.", reply_markup=main_menu())
