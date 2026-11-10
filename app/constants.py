@@ -51,12 +51,27 @@ SESSION_DESCRIPTIONS = {
 }
 
 # ---------------------------------------------------------------- currencies
+# Rendering labels for any currency that appears on an event. Covers the 9
+# majors (user-selectable) plus 6 minor currencies mapped from Finance
+# Calendar's extra country coverage (Malaysia, Korea, India, HK, Norway,
+# Sweden). Minor currencies render with their flag but are not shown in the
+# onboarding/preferences selector — users filter by major only.
 CURRENCY_LABEL = {
+    # --- majors (user-selectable) ---
     "USD": "🇺🇸 USD", "GBP": "🇬🇧 GBP", "EUR": "🇪🇺 EUR", "JPY": "🇯🇵 JPY",
     "AUD": "🇦🇺 AUD", "CAD": "🇨🇦 CAD", "CHF": "🇨🇭 CHF", "NZD": "🇳🇿 NZD",
     "CNY": "🇨🇳 CNY",
+    # --- minors (render only) ---
+    "MYR": "🇲🇾 MYR", "KRW": "🇰🇷 KRW", "INR": "🇮🇳 INR",
+    "HKD": "🇭🇰 HKD", "NOK": "🇳🇴 NOK", "SEK": "🇸🇪 SEK",
 }
-ALL_CURRENCIES = list(CURRENCY_LABEL.keys())
+
+# Currencies offered in onboarding and preferences. Kept to the 9 majors so
+# the selector stays focused. Minor currencies still render properly on any
+# event that arrives — they're just not user-selectable filters.
+ALL_CURRENCIES = [
+    "USD", "GBP", "EUR", "JPY", "AUD", "CAD", "CHF", "NZD", "CNY",
+]
 
 # ---------------------------------------------------------------- instruments
 INSTRUMENT_MAP: dict[str, set[str]] = {
@@ -100,9 +115,6 @@ INSTRUMENT_PRIORITY = [
 ]
 
 # ---------------------------------------------------------------- channel gate
-# Channel handles, display names, descriptions, and the folder URL live in
-# app/config.py so they can be overridden via .env. Only static labels
-# that never change live here.
 VERIFY_BUTTON_LABEL = "✅ Verify"
 
 # ---------------------------------------------------------------- UI copy

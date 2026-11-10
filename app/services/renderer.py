@@ -9,6 +9,12 @@ from app.constants import (
 from app.db.models import EconomicEvent
 from app.utils.timezones import fmt_day, fmt_time
 
+IMPACT_TAG_LABEL = {
+    "high": "HIGH",
+    "medium": "MED",
+    "low": "LOW",
+}
+
 
 def currency_badge(code: str | None) -> str:
     if not code:
@@ -70,6 +76,86 @@ def render_result(event: EconomicEvent, relevance: list[str], tz: str) -> str:
         include_surprise=True,
         include_disclaimer=True,
     ))
+
+
+# ---------------------------------------------------------------- grouped
+def render_grouped_alert(
+    events: list[EconomicEvent], timing_key: str, relevance: list[str], tz: str
+) -> str:
+    from app.constants import ALERT_TIMINGS_BY_KEY
+    minutes = ALERT_TIMINGS_BY_KEY[timing_key].minutes
+    label = "1 Hour Warning" if minutes == 60 else f"{minutes} Minute Warning"
+    return _compose_grouped(
+        header=f"⏰ <b>{label}</b>",
+        events=events,
+        tz=tz,
+        relevance=relevance,
+    )
+
+
+def render_grouped_release(
+    events: list[EconomicEvent], relevance: list[str], tz: str
+) -> str:
+    return _compose_grouped(
+        header="🚨 <b>Release Now</b>",
+        events=events,
+        tz=tz,
+        relevance=relevance,
+        include_actuals=True,
+    )
+
+
+def render_grouped_result(
+    events: list[EconomicEvent], relevance: list[str], tz: str
+) -> str:
+    return _compose_grouped(
+        header="📢 <b>Result</b>",
+        events=events,
+        tz=tz,
+        relevance=relevance,
+        include_actuals=True,
+        include_disclaimer=True,
+    )
+
+
+def _compose_grouped(
+    header: str,
+    events: list[EconomicEvent],
+    tz: str,
+    relevance: list[str],
+    include_actuals: bool = False,
+    include_disclaimer: bool = False,
+) -> str:
+    """Template A: header, N-events line, impact-tagged bullets, relevance."""
+    release_time = fmt_time(events[0].event_time, tz)
+    lines = [
+        header,
+        "",
+        f"<b>{len(events)} events at {release_time}</b>",
+        "",
+    ]
+    for event in events:
+        emoji = IMPACT_EMOJI.get(event.impact, "⚪️")
+        tag = _impact_tag(event.impact)
+        bullet = f"{emoji}{tag} {event.event_name}"
+        if include_actuals and event.has_actual:
+            bullet += f" — <b>{event.actual}</b>"
+        lines.append(bullet)
+
+    if relevance:
+        lines += ["", f"🎯 {' · '.join(relevance)}"]
+
+    if include_disclaimer:
+        lines += ["", DISCLAIMER]
+
+    return "\n".join(lines)
+
+
+def _impact_tag(impact: str) -> str:
+    label = IMPACT_TAG_LABEL.get(impact)
+    if not label:
+        return ""
+    return f" [<b>{label}</b>]"
 
 
 # ---------------------------------------------------------------- session

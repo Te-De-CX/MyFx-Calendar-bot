@@ -11,6 +11,17 @@ provider is down, already-stored events continue to fire on schedule.
 
 The /changes feed returns field-level diffs, not event snapshots. We only
 act on records where field == "actual"; the new value lives at change["new"].
+
+Cursor lifecycle:
+  * On first run (or after a stale-cursor recovery), the state table holds
+    only a `since` timestamp. The next poll uses `since=...`.
+  * When the server returns a `next_cursor`, we save it and the next poll
+    uses `cursor=...`. The `since` field is kept as a fallback.
+  * If the server rotates its snapshot between polls, resuming from a
+    stale `cursor` returns 409. We catch FinanceCalendarSnapshotStale,
+    clear the saved state, seed a fresh `since=now-lookback`, and retry.
+    If the retry also 409s, we give up for this cycle — the next 15-min
+    tick starts from the clean state (no cursor, no since) and seeds again.
 """
 
 import logging
@@ -31,6 +42,7 @@ from app.services.financecalendar import (
     FinanceCalendarClient,
     FinanceCalendarError,
     FinanceCalendarRateLimited,
+    FinanceCalendarSnapshotStale,
     normalize_event,
 )
 from app.utils.timezones import utcnow
@@ -96,11 +108,13 @@ async def refresh_recent_actuals(session: AsyncSession) -> int:
     Reads one page at a time (limit=500), advances the cursor only after
     each page is fully applied, stops when has_more == false.
 
-    Cursor persistence note: when the response has has_more=False and no
-    next_cursor (the typical "no changes since last poll" case), we still
-    save a `since` timestamp so the next poll continues from here instead
-    of re-seeding with now-1h. Without this, quiet accounts would log
-    "first run — seeding" every poll forever and lose incremental semantics.
+    Cursor persistence:
+      * has_more=False + no next_cursor + first poll → save `since` so the
+        next poll continues from that timestamp (doesn't re-seed now-1h).
+      * next_cursor present → save cursor AND since; next poll uses cursor.
+      * 409 Conflict → the saved cursor is bound to a stale snapshot.
+        Clear the state, seed a fresh `since`, retry once. If the retry
+        also 409s, break — the next tick will start from clean state.
 
     Corrections to already-stored actuals are logged but not applied — the
     safety invariant says actuals only move from null to a value.
@@ -118,6 +132,7 @@ async def refresh_recent_actuals(session: AsyncSession) -> int:
     total_applied = 0
     total_corrections = 0
     pages = 0
+    retried_stale = False
 
     while pages < 100:  # hard safety cap on pagination
         try:
@@ -125,6 +140,28 @@ async def refresh_recent_actuals(session: AsyncSession) -> int:
                 cursor=cursor,
                 since=since if not cursor else None,
             )
+        except FinanceCalendarSnapshotStale as exc:
+            if retried_stale:
+                log.error(
+                    "changes: stale cursor persisted after retry — giving up this cycle: %s",
+                    exc,
+                )
+                break
+
+            log.warning(
+                "changes: cursor bound to stale snapshot (409) — resetting to "
+                "since=now-%sh and retrying once: %s",
+                settings.initial_changes_lookback_hours, exc,
+            )
+            # Clear the persisted state so even if the retry fails, the next
+            # cycle starts clean instead of reloading the broken cursor.
+            await set_sync_state(session, CHANGES_CURSOR_KEY, {})
+            cursor = None
+            seed = utcnow() - timedelta(hours=settings.initial_changes_lookback_hours)
+            since = seed.strftime("%Y-%m-%dT%H:%M:%SZ")
+            retried_stale = True
+            continue
+
         except FinanceCalendarRateLimited as exc:
             log.warning("FinanceCalendar rate limited during changes sync: %s", exc)
             break
@@ -134,6 +171,9 @@ async def refresh_recent_actuals(session: AsyncSession) -> int:
         except FinanceCalendarError as exc:
             log.error("FinanceCalendar changes sync failed: %s", exc)
             break
+
+        # Successful fetch — a stale-cursor retry is now resolved.
+        retried_stale = False
 
         applied, corrections = await _apply_changes(session, changes)
         total_applied += applied

@@ -20,6 +20,11 @@ Known provider limitations (verified against the live API):
 3. The /changes feed can return multiple records per event. Result
    notifications are deduplicated downstream by the notifications table's
    unique dedup_key.
+4. The /changes cursor is bound to the snapshot that produced it. If the
+   server rotates snapshots between polls, resuming from an old cursor
+   returns HTTP 409 Conflict. Recovery is handled by the sync layer
+   (app/services/sync.py) which discards the cursor and re-seeds with a
+   fresh `since` timestamp.
 """
 
 import logging
@@ -49,6 +54,16 @@ class FinanceCalendarBudgetExhausted(FinanceCalendarError):
     """Our own daily budget guard tripped — do not call the API."""
 
 
+class FinanceCalendarSnapshotStale(FinanceCalendarError):
+    """The /changes cursor points at a superseded snapshot (HTTP 409).
+
+    Recovery: discard the cursor, re-seed with `since = now - lookback`,
+    and retry. Caller (app/services/sync.py::refresh_recent_actuals) does
+    this automatically.
+    """
+    pass
+
+
 @dataclass
 class RateLimitSnapshot:
     limit: int | None = None
@@ -72,6 +87,17 @@ COUNTRY_TO_CURRENCY: dict[str, str] = {
     "new zealand": "NZD", "nz": "NZD",
     "switzerland": "CHF", "ch": "CHF",
     "china": "CNY", "cn": "CNY",
+    # Remaining Finance Calendar countries — previously unmapped, which
+    # caused their events to render with NULL currency and be treated as
+    # currency-neutral by the matcher (they leaked to every user). Now
+    # mapped so the calendar shows the correct flag and the alert relevance
+    # line reflects the right instruments.
+    "malaysia": "MYR", "my": "MYR",
+    "south korea": "KRW", "korea": "KRW", "republic of korea": "KRW", "kr": "KRW",
+    "india": "INR", "in": "INR",
+    "hong kong": "HKD", "hong kong sar": "HKD", "hk": "HKD",
+    "norway": "NOK", "no": "NOK",
+    "sweden": "SEK", "se": "SEK",
 }
 
 IMPACT_MAP: dict[str, str] = {
@@ -87,14 +113,15 @@ PAGE_SIZE = 500
 class FinanceCalendarClient:
     """Thin client for Finance Calendar v1.
 
-    Auth: X-API-Key header (required as of Nov 2026). The key is loaded from
-    FINANCECALENDAR_API_KEY via Settings; if empty, requests will return 401.
+    Auth: X-API-Key header (required as of Nov 2026).
 
     Budget:
-      * Free tier is 250 req/day with a verified key (was 2000 without one).
+      * Free tier is 250 req/day with a verified key.
       * Monthly cap is 5000 req/month.
       * We cap normal operation at (daily_limit - reserved_requests).
       * On 429 we raise FinanceCalendarRateLimited. No auto-retry.
+      * On 409 (stale /changes cursor) we raise FinanceCalendarSnapshotStale.
+        Recovery is delegated to the caller.
     """
 
     def __init__(
@@ -182,6 +209,15 @@ class FinanceCalendarClient:
                 retry_after,
             )
             raise FinanceCalendarRateLimited(f"429 from {path}", retry_after=retry_after)
+
+        if resp.status_code == 409:
+            log.warning(
+                "FinanceCalendar 409 on %s — stale cursor/snapshot: %s",
+                path, resp.text[:200],
+            )
+            raise FinanceCalendarSnapshotStale(
+                f"409 from {path}: snapshot rotated mid-pagination — {resp.text[:200]}"
+            )
 
         if resp.status_code >= 400:
             raise FinanceCalendarError(f"{resp.status_code} from {path}: {resp.text[:200]}")

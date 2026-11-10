@@ -91,11 +91,29 @@ async def open_section(call: CallbackQuery, user: User) -> None:
 @router.callback_query(F.data == "pref:mode")
 async def toggle_mode(call: CallbackQuery, session: AsyncSession, user: User) -> None:
     prefs = user.preferences
-    prefs.filter_type = "instrument" if prefs.filter_type == "currency" else "currency"
+    target = "instrument" if prefs.filter_type == "currency" else "currency"
+
+    # Guard: switching to a mode with no selections creates a broken state
+    # (filter_type='instrument' with instruments={} accepts everything). Force
+    # the user to pick at least one item in the target mode first.
+    if target == "instrument" and not prefs.instruments:
+        await call.answer(
+            "Pick at least one instrument in 📈 Instruments first, then switch.",
+            show_alert=True,
+        )
+        return
+    if target == "currency" and not prefs.currencies:
+        await call.answer(
+            "Pick at least one currency in 💱 Currencies first, then switch.",
+            show_alert=True,
+        )
+        return
+
+    prefs.filter_type = target
     await session.commit()
-    spec = INSTRUMENT_SPEC if prefs.filter_type == "instrument" else CURRENCY_SPEC
+    spec = INSTRUMENT_SPEC if target == "instrument" else CURRENCY_SPEC
     selected = _selected(prefs, spec.key)
-    await call.answer(f"Switched to {prefs.filter_type} mode")
+    await call.answer(f"Switched to {target} mode")
     try:
         await call.message.edit_text(
             render_multiselect_text(spec, selected),
