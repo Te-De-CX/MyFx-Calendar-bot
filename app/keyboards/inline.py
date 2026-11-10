@@ -28,25 +28,36 @@ def render_multiselect(spec: MultiSelectSpec, selected: set[str]) -> InlineKeybo
     rows: list[list[InlineKeyboardButton]] = []
     row: list[InlineKeyboardButton] = []
 
+    # Optional "All" toggle — always shown first when the spec allows it.
     if spec.allow_all:
         mark = "✅" if "__all__" in selected else "▫️"
         rows.append([
-            InlineKeyboardButton(text=f"{mark} 🌎 All", callback_data=f"{CB}:{spec.key}:__all__")
-        ])
-    else:
-        for opt in spec.options:
-            mark = "✅" if opt.value in selected else "▫️"
-            row.append(
-                InlineKeyboardButton(
-                    text=f"{mark} {opt.label}",
-                    callback_data=f"{CB}:{spec.key}:{opt.value}",
-                )
+            InlineKeyboardButton(
+                text=f"{mark} 🌎 All",
+                callback_data=f"{CB}:{spec.key}:__all__",
             )
-            if len(row) == spec.columns:
-                rows.append(row)
-                row = []
-        if row:
+        ])
+
+    # Individual options — always rendered, whether or not allow_all is set.
+    #
+    # BUG FIX: previously this loop was inside the `else` branch of
+    # `if spec.allow_all`. When allow_all=True (which is the case for
+    # CURRENCY_SPEC), the loop never ran, so users could only ever tap
+    # "All" — never a specific currency. Every user in the DB ended up
+    # with currencies={__all__} because it was the only choice.
+    for opt in spec.options:
+        mark = "✅" if opt.value in selected else "▫️"
+        row.append(
+            InlineKeyboardButton(
+                text=f"{mark} {opt.label}",
+                callback_data=f"{CB}:{spec.key}:{opt.value}",
+            )
+        )
+        if len(row) == spec.columns:
             rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
 
     rows.extend(spec.extra_rows)
     rows.append([
@@ -58,6 +69,8 @@ def render_multiselect(spec: MultiSelectSpec, selected: set[str]) -> InlineKeybo
 def render_multiselect_text(spec: MultiSelectSpec, selected: set[str]) -> str:
     if not selected:
         chosen = "<i>nothing selected yet</i>"
+    elif "__all__" in selected:
+        chosen = "<b>All</b>"
     else:
         labels = {o.value: o.label for o in spec.options}
         chosen = " • ".join(labels.get(v, v) for v in sorted(selected))
