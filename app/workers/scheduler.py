@@ -4,12 +4,14 @@ from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter, TelegramAPIError
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.config import get_settings
 from app.constants import (
     DIVIDER,
+    IMPACT_EMOJI,
     INSTRUMENT_PRIORITY,
     SESSION_PRE_ALERT_MINUTES,
     TRADING_SESSIONS_BY_KEY,
@@ -33,13 +35,12 @@ from app.utils.timezones import fmt_time, resolve_tz, utcnow
 log = logging.getLogger(__name__)
 settings = get_settings()
 
-# Session notifications older than this are skipped rather than sent late.
 SESSION_STALENESS_LIMIT_SECONDS = 600
 
-# Event notification types that can be batched together when they fire in
-# the same minute for the same destination. Sessions and teasers are always
-# sent individually.
 BATCHABLE_NOTIFICATION_TYPES = {"1h", "30m", "15m", "5m", "release", "result"}
+
+# Summary notification types — never batched, always sent individually.
+SUMMARY_NOTIFICATION_TYPES = {"daily_summary", "weekly_summary"}
 
 
 class NotificationScheduler:
@@ -51,7 +52,6 @@ class NotificationScheduler:
         self._running = False
         self._last_sync: datetime | None = None
 
-    # ------------------------------------------------------------ lifecycle
     def start(self) -> None:
         self._running = True
         self._tick_task = asyncio.create_task(self._tick_loop(), name="scheduler-tick")
@@ -68,7 +68,6 @@ class NotificationScheduler:
                 except asyncio.CancelledError:
                     pass
 
-    # ------------------------------------------------------------ loops
     async def _sync_loop(self) -> None:
         while self._running:
             try:
@@ -96,12 +95,12 @@ class NotificationScheduler:
                 log.exception("scheduler tick failed")
             await asyncio.sleep(settings.scheduler_tick)
 
-    # ------------------------------------------------------------ core
     async def tick(self) -> None:
         now = utcnow()
         async with SessionFactory() as session:
             await self._materialize_events(session, now)
             await self._materialize_sessions(session, now)
+            await self._materialize_summaries(session, now)
             await self._materialize_teasers(session, now)
             pending = await claim_pending_notifications(session, now)
             await self._dispatch(session, pending, now)
@@ -202,12 +201,81 @@ class NotificationScheduler:
 
         await self._insert_ignore(session, rows)
 
-    async def _materialize_teasers(self, session, now: datetime) -> None:
-        """Daily stats preview for gate-state users.
+    async def _materialize_summaries(self, session, now: datetime) -> None:
+        """Materialize daily/weekly summary notifications.
 
-        Fires once per user per day when their local hour equals
-        teaser_send_hour. Stops after teaser_max_days from user creation.
+        - Daily: fires once per user per local day, within
+          [daily_summary_hour, daily_summary_hour + summary_send_window_hours).
+        - Weekly: fires once per ISO week on weekly_summary_day (default Mon).
+        - Dedup: sum:daily:{user.id}:{dest.id}:{date} / sum:weekly:{user.id}:{dest.id}:{year-Wnn}
+        - Skips when the user has both summaries disabled.
+        - Rendering will skip messages with zero matching events (decision 2).
         """
+        stmt = (
+            select(User, UserPreference, Destination)
+            .join(UserPreference, UserPreference.user_id == User.id)
+            .join(Destination, Destination.owner_id == User.id)
+            .where(
+                User.is_blocked.is_(False),
+                User.onboarded_at.is_not(None),
+                Destination.destination_type == "personal",
+                Destination.is_active.is_(True),
+            )
+        )
+        results = (await session.execute(stmt)).all()
+        if not results:
+            return
+
+        window = settings.summary_send_window_hours
+        rows: list[dict] = []
+
+        for user, prefs, destination in results:
+            if not prefs.daily_summary and not prefs.weekly_summary:
+                continue
+
+            user_tz = resolve_tz(user.timezone)
+            now_local = now.astimezone(user_tz)
+            local_date = now_local.date()
+            local_hour = now_local.hour
+
+            # --- daily ---
+            if prefs.daily_summary and (
+                settings.daily_summary_hour
+                <= local_hour
+                < settings.daily_summary_hour + window
+            ):
+                rows.append({
+                    "dedup_key": f"sum:daily:{user.id}:{destination.id}:{local_date.isoformat()}",
+                    "event_id": None,
+                    "destination_id": destination.id,
+                    "notification_type": "daily_summary",
+                    "scheduled_for": now,
+                    "status": "pending",
+                })
+
+            # --- weekly ---
+            if (
+                prefs.weekly_summary
+                and now_local.weekday() == settings.weekly_summary_day
+                and settings.weekly_summary_hour
+                <= local_hour
+                < settings.weekly_summary_hour + window
+            ):
+                iso_year, iso_week, _ = local_date.isocalendar()
+                week_key = f"{iso_year}-W{iso_week:02d}"
+                rows.append({
+                    "dedup_key": f"sum:weekly:{user.id}:{destination.id}:{week_key}",
+                    "event_id": None,
+                    "destination_id": destination.id,
+                    "notification_type": "weekly_summary",
+                    "scheduled_for": now,
+                    "status": "pending",
+                })
+
+        await self._insert_ignore(session, rows)
+
+    async def _materialize_teasers(self, session, now: datetime) -> None:
+        """Daily stats preview for gate-state users."""
         cutoff = now - timedelta(days=settings.teaser_max_days)
 
         stmt = (
@@ -248,12 +316,6 @@ class NotificationScheduler:
 
     @staticmethod
     def _session_open(session_def, now: datetime) -> datetime:
-        """Return the next occurrence of the session's open time.
-
-        Rolls to tomorrow only if the computed time is more than 5 minutes
-        in the past (mirrors the materialization look-back window). This
-        handles all four sessions uniformly.
-        """
         base = now.astimezone(timezone.utc)
         candidate = base.replace(
             hour=session_def.open_utc_hour,
@@ -265,15 +327,7 @@ class NotificationScheduler:
             candidate += timedelta(days=1)
         return candidate
 
-    # ------------------------------------------------------------ dispatch
     async def _dispatch(self, session, pending: list[Notification], now: datetime) -> None:
-        """Dispatch pending notifications, batching event alerts that fire
-        for the same destination + timing in the same minute.
-
-        Sessions and teasers go through the single-message path. Event alerts
-        of size 1 also go through the single path — the grouped renderer only
-        activates for 2+ events.
-        """
         if not pending:
             return
 
@@ -288,7 +342,6 @@ class NotificationScheduler:
             else:
                 singles.append(n)
 
-        # Non-batchable types (sessions, teasers)
         for notification in singles:
             try:
                 await self._send_one(session, notification, now)
@@ -298,7 +351,6 @@ class NotificationScheduler:
                 notification.error = str(exc)[:500]
                 await session.commit()
 
-        # Batchable types: single path for size 1, grouped path for size 2+
         for key, group in groups.items():
             if len(group) == 1:
                 try:
@@ -324,9 +376,6 @@ class NotificationScheduler:
     async def _send_group(
         self, session, notifications: list[Notification], now: datetime
     ) -> None:
-        """Send one grouped message for N notifications sharing a destination
-        and timing. Guard checks are evaluated against the group's first
-        notification — all group members share destination_id."""
         first = notifications[0]
         destination = await session.get(Destination, first.destination_id)
         if destination is None or not destination.is_active:
@@ -401,14 +450,6 @@ class NotificationScheduler:
     async def _build_group_text(
         self, session, notifications: list[Notification], config, tz: str
     ) -> tuple[str | None, list[Notification]]:
-        """Build the grouped message text.
-
-        Returns (text, included_notifications). Notifications excluded from
-        the message (missing event, result without actual) are marked skipped
-        in-place — caller commits once on the shared session.
-
-        Falls back to single-event rendering if only one notification survives.
-        """
         ntype = notifications[0].notification_type
 
         events_with_notifs: list[tuple[EconomicEvent, Notification]] = []
@@ -435,7 +476,6 @@ class NotificationScheduler:
         to_send = [n for _, n in events_with_notifs]
         relevance = _merge_relevance(events, config)
 
-        # Fallback to single-event format when only one survived filtering
         if len(events) == 1:
             event = events[0]
             if ntype == "release":
@@ -469,9 +509,24 @@ class NotificationScheduler:
             await session.commit()
             return
 
-        if not owner.is_onboarded and notification.notification_type != "daily_teaser":
+        if not owner.is_onboarded and notification.notification_type not in (
+            "daily_teaser", "daily_summary", "weekly_summary",
+        ):
             notification.status = "skipped"
             notification.error = "user not onboarded"
+            await session.commit()
+            return
+
+        # Daily/weekly summaries respect the user's current toggle state,
+        # even if the notification was materialized earlier.
+        if notification.notification_type == "daily_summary" and not prefs.daily_summary:
+            notification.status = "skipped"
+            notification.error = "daily summary disabled after materialization"
+            await session.commit()
+            return
+        if notification.notification_type == "weekly_summary" and not prefs.weekly_summary:
+            notification.status = "skipped"
+            notification.error = "weekly summary disabled after materialization"
             await session.commit()
             return
 
@@ -485,16 +540,26 @@ class NotificationScheduler:
 
         tz = destination.settings.get("timezone", owner.timezone)
         config = matching.resolve(destination, prefs, tz)
-        text = await self._build_text(session, notification, config, tz)
+        text, reply_markup = await self._build_text(session, notification, config, tz)
 
         if text is None:
+            # If the renderer skipped (e.g. zero matching events for summary),
+            # mark the notification skipped so it doesn't retry forever.
+            if notification.notification_type in SUMMARY_NOTIFICATION_TYPES:
+                notification.status = "skipped"
+                notification.error = "no matching events for summary"
+                await session.commit()
             return
 
         try:
-            await self.bot.send_message(destination.telegram_chat_id, text)
+            await self.bot.send_message(
+                destination.telegram_chat_id, text, reply_markup=reply_markup,
+            )
         except TelegramRetryAfter as exc:
             await asyncio.sleep(exc.retry_after)
-            await self.bot.send_message(destination.telegram_chat_id, text)
+            await self.bot.send_message(
+                destination.telegram_chat_id, text, reply_markup=reply_markup,
+            )
         except TelegramForbiddenError:
             destination.is_active = False
             notification.status = "failed"
@@ -514,16 +579,25 @@ class NotificationScheduler:
         notification.attempts += 1
         await session.commit()
 
-    async def _build_text(self, session, notification: Notification, config, tz) -> str | None:
+    async def _build_text(
+        self, session, notification: Notification, config, tz
+    ) -> tuple[str | None, InlineKeyboardMarkup | None]:
         ntype = notification.notification_type
 
         if ntype == "daily_teaser":
-            return await self._render_daily_teaser(session, notification, tz)
+            text = await self._render_daily_teaser(session, notification, tz)
+            return text, None
+
+        if ntype == "daily_summary":
+            return await self._render_daily_summary(session, notification, tz)
+
+        if ntype == "weekly_summary":
+            return await self._render_weekly_summary(session, notification, tz)
 
         if ntype.startswith("session_"):
             parts = ntype.split("_")
             if len(parts) < 3:
-                return None
+                return None, None
             kind = parts[-1]
             session_key = "_".join(parts[1:-1])
             session_def = TRADING_SESSIONS_BY_KEY.get(session_key)
@@ -532,18 +606,18 @@ class NotificationScheduler:
                     "unknown session key in notification %s: key=%r",
                     notification.id, session_key,
                 )
-                return None
+                return None, None
             opens_at = notification.scheduled_for + (
                 timedelta(minutes=SESSION_PRE_ALERT_MINUTES) if kind == "pre" else timedelta()
             )
-            return render_session(session_def, opens_at, tz, pre=(kind == "pre"))
+            return render_session(session_def, opens_at, tz, pre=(kind == "pre")), None
 
         if notification.event_id is None:
-            return None
+            return None, None
 
         event = await session.get(EconomicEvent, notification.event_id)
         if event is None:
-            return None
+            return None, None
 
         relevance = matching.relevant_instruments(event, config)
 
@@ -552,13 +626,177 @@ class NotificationScheduler:
                 notification.status = "skipped"
                 notification.error = "no actual at dispatch time"
                 await session.commit()
-                return None
-            return render_result(event, relevance, tz)
+                return None, None
+            return render_result(event, relevance, tz), None
 
         if ntype == "release":
-            return render_release(event, relevance, tz)
+            return render_release(event, relevance, tz), None
 
-        return render_alert(event, ntype, relevance, tz)
+        return render_alert(event, ntype, relevance, tz), None
+
+    async def _render_daily_summary(
+        self, session, notification: Notification, tz: str
+    ) -> tuple[str | None, InlineKeyboardMarkup | None]:
+        """D2 template: top 3 events + counts + view-all button.
+
+        Respects user preferences (currency/instrument/impact filters).
+        Returns (None, None) when the user has zero matching events today,
+        so the caller skips silently (decision 2).
+        """
+        destination = await session.get(Destination, notification.destination_id)
+        if destination is None:
+            return None, None
+        user = await session.get(User, destination.owner_id)
+        if user is None:
+            return None, None
+        prefs = (
+            await session.execute(
+                select(UserPreference).where(UserPreference.user_id == user.id)
+            )
+        ).scalar_one_or_none()
+        if prefs is None:
+            return None, None
+
+        tz_name = destination.settings.get("timezone", user.timezone)
+        config = matching.resolve(destination, prefs, tz_name)
+
+        user_tz = resolve_tz(tz_name)
+        now = utcnow()
+        now_local = now.astimezone(user_tz)
+        day_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        day_end = day_start + timedelta(days=1)
+
+        raw_events = await events_between(session, day_start, day_end)
+        matched = [
+            e for e in raw_events
+            if e.currency and matching.event_matches(e, config)
+        ]
+
+        if not matched:
+            return None, None  # skip silently
+
+        high = sum(1 for e in matched if e.impact == "high")
+        medium = sum(1 for e in matched if e.impact == "medium")
+        low = sum(1 for e in matched if e.impact == "low")
+
+        upcoming = [e for e in matched if e.event_time >= now]
+        top_events = sorted(upcoming, key=lambda e: e.event_time)[:3]
+
+        lines = [
+            "📊 <b>Daily Market Preview</b>",
+            f"<i>{now_local.strftime('%A, %d %b %Y')}</i>",
+            "",
+            f"📅 <b>{len(matched)} releases scheduled today</b>",
+            f"🔴 {high} high · 🟠 {medium} medium · 🟢 {low} low",
+        ]
+
+        if top_events:
+            lines += ["", "🔥 <b>Today's top releases:</b>"]
+            for e in top_events:
+                emoji = IMPACT_EMOJI.get(e.impact, "⚪️")
+                time_str = fmt_time(e.event_time, tz_name)
+                cur = e.currency or "—"
+                lines.append(f"{emoji} {time_str} · {cur} {e.event_name}")
+
+        text = "\n".join(lines)
+        markup = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(
+                text=f"📋 View all {len(matched)} events",
+                callback_data="sum:view:daily",
+            )
+        ]])
+        return text, markup
+
+    async def _render_weekly_summary(
+        self, session, notification: Notification, tz: str
+    ) -> tuple[str | None, InlineKeyboardMarkup | None]:
+        """W1 template: top 3 high-impact events + counts + view-week button.
+
+        Weekly range is Monday 00:00 through Sunday 23:59 in the user's local
+        timezone (decision 4). Falls back to top medium-impact if there are
+        no high-impact events that week. Returns (None, None) on zero matches.
+        """
+        destination = await session.get(Destination, notification.destination_id)
+        if destination is None:
+            return None, None
+        user = await session.get(User, destination.owner_id)
+        if user is None:
+            return None, None
+        prefs = (
+            await session.execute(
+                select(UserPreference).where(UserPreference.user_id == user.id)
+            )
+        ).scalar_one_or_none()
+        if prefs is None:
+            return None, None
+
+        tz_name = destination.settings.get("timezone", user.timezone)
+        config = matching.resolve(destination, prefs, tz_name)
+
+        user_tz = resolve_tz(tz_name)
+        now = utcnow()
+        now_local = now.astimezone(user_tz)
+
+        # Monday of current week (weekday: Mon=0, Sun=6)
+        monday = (now_local - timedelta(days=now_local.weekday())).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        next_monday = monday + timedelta(days=7)
+        sunday_end = monday + timedelta(days=6)
+
+        raw_events = await events_between(session, monday, next_monday)
+        matched = [
+            e for e in raw_events
+            if e.currency and matching.event_matches(e, config)
+        ]
+
+        if not matched:
+            return None, None
+
+        high = sum(1 for e in matched if e.impact == "high")
+        medium = sum(1 for e in matched if e.impact == "medium")
+        low = sum(1 for e in matched if e.impact == "low")
+
+        high_events = sorted(
+            [e for e in matched if e.impact == "high"],
+            key=lambda e: e.event_time,
+        )[:3]
+
+        if high_events:
+            section_title = "🔥 <b>Top high-impact this week:</b>"
+            display_events = high_events
+        else:
+            display_events = sorted(
+                [e for e in matched if e.impact == "medium"],
+                key=lambda e: e.event_time,
+            )[:3]
+            section_title = "🔥 <b>Top medium-impact this week:</b>"
+
+        lines = [
+            "📆 <b>Weekly Market Preview</b>",
+            f"<i>Week of {monday.strftime('%d %b')} – {sunday_end.strftime('%d %b %Y')}</i>",
+            "",
+            f"📅 <b>{len(matched)} releases scheduled this week</b>",
+            f"🔴 {high} high · 🟠 {medium} medium · 🟢 {low} low",
+        ]
+
+        if display_events:
+            lines += ["", section_title]
+            for e in display_events:
+                emoji = IMPACT_EMOJI.get(e.impact, "⚪️")
+                day_str = fmt_time(e.event_time, tz_name, "%a")
+                time_str = fmt_time(e.event_time, tz_name, "%H:%M")
+                cur = e.currency or "—"
+                lines.append(f"{emoji} {day_str} {time_str} · {cur} {e.event_name}")
+
+        text = "\n".join(lines)
+        markup = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(
+                text="📋 View full week",
+                callback_data="sum:view:weekly",
+            )
+        ]])
+        return text, markup
 
     async def _render_daily_teaser(
         self, session, notification: Notification, tz: str
@@ -618,10 +856,7 @@ class NotificationScheduler:
                 facts.append(f"Previous {top.previous}")
             fact_str = " · ".join(facts)
 
-            lines += [
-                "",
-                f"🔥 <b>Top event:</b> {top.currency or '—'} {top.event_name}",
-            ]
+            lines += ["", f"🔥 <b>Top event:</b> {top.currency or '—'} {top.event_name}"]
             if fact_str:
                 lines.append(f"🕐 {time_str} · {fact_str}")
             else:
@@ -641,7 +876,6 @@ class NotificationScheduler:
 
         return "\n".join(lines)
 
-    # ------------------------------------------------------------ helpers
     async def _load_destinations(self, session):
         stmt = (
             select(Destination, UserPreference, User.timezone)
@@ -667,8 +901,6 @@ class NotificationScheduler:
 
 
 def _merge_relevance(events: list[EconomicEvent], config) -> list[str]:
-    """Union of relevant instruments across a group of events, ranked by
-    INSTRUMENT_PRIORITY and capped at 6."""
     all_relevant: set[str] = set()
     for event in events:
         all_relevant.update(matching.relevant_instruments(event, config))

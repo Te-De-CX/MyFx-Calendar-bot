@@ -46,7 +46,7 @@ INSTRUMENT_SPEC = MultiSelectSpec(
 )
 
 TIMING_SPEC = MultiSelectSpec(
-    key="tim",
+    key="Tim",
     title="⏰ Alert Timing",
     subtitle="When should we alert you? Pick as many as you like.",
     columns=1,
@@ -72,8 +72,21 @@ SESSION_SPEC = MultiSelectSpec(
     ],
 )
 
+SUMMARY_SPEC = MultiSelectSpec(
+    key="sum",
+    title="📬 Market Summaries",
+    subtitle="Morning previews of the day's and week's releases (7 AM local).",
+    columns=1,
+    options=[
+        Option("daily", "📊 Daily summary (every morning)"),
+        Option("weekly", "📆 Weekly summary (every Monday)"),
+    ],
+)
+
 SPECS: dict[str, MultiSelectSpec] = {
-    s.key: s for s in (IMPACT_SPEC, CURRENCY_SPEC, INSTRUMENT_SPEC, TIMING_SPEC, SESSION_SPEC)
+    s.key: s for s in (
+        IMPACT_SPEC, CURRENCY_SPEC, INSTRUMENT_SPEC, TIMING_SPEC, SESSION_SPEC, SUMMARY_SPEC,
+    )
 }
 
 FIELD_ATTR = {
@@ -82,6 +95,7 @@ FIELD_ATTR = {
     "ins": ("instruments", True),
     "tim": None,
     "ses": None,
+    "sum": None,
 }
 
 IMPACT_ATTR = {"high": "high_impact", "medium": "medium_impact", "low": "low_impact"}
@@ -93,6 +107,7 @@ SESSION_ATTR = {
     "sydney": "session_sydney", "tokyo": "session_tokyo",
     "london": "session_london", "new_york": "session_new_york",
 }
+SUMMARY_ATTR = {"daily": "daily_summary", "weekly": "weekly_summary"}
 
 
 # ------------------------------------------------------------------ entry
@@ -101,7 +116,7 @@ async def begin(call: CallbackQuery, session: AsyncSession, user: User) -> None:
     try:
         await call.answer()
     except TelegramNetworkError:
-        pass  # transient network blip — continue regardless
+        pass
     await _show(call, session, user, IMPACT_SPEC)
     user.onboarding_step = "imp"
     await session.commit()
@@ -156,13 +171,18 @@ def _apply_toggle(prefs, field: str, value: str) -> None:
         setattr(prefs, attr, not getattr(prefs, attr))
         return
 
-    if field == "tim":
+    if field == "Tim":
         attr = TIMING_ATTR[value]
         setattr(prefs, attr, not getattr(prefs, attr))
         return
 
     if field == "ses":
         attr = SESSION_ATTR[value]
+        setattr(prefs, attr, not getattr(prefs, attr))
+        return
+
+    if field == "sum":
+        attr = SUMMARY_ATTR[value]
         setattr(prefs, attr, not getattr(prefs, attr))
         return
 
@@ -185,10 +205,12 @@ def _apply_toggle(prefs, field: str, value: str) -> None:
 def _selected(prefs, field: str) -> set[str]:
     if field == "imp":
         return {v for v, a in IMPACT_ATTR.items() if getattr(prefs, a)}
-    if field == "tim":
+    if field == "Tim":
         return {v for v, a in TIMING_ATTR.items() if getattr(prefs, a)}
     if field == "ses":
         return {v for v, a in SESSION_ATTR.items() if getattr(prefs, a)}
+    if field == "sum":
+        return {v for v, a in SUMMARY_ATTR.items() if getattr(prefs, a)}
     attr, _ = FIELD_ATTR[field]
     return set(getattr(prefs, attr) or [])
 
@@ -222,10 +244,11 @@ async def _advance(call: CallbackQuery, session, user: User, field: str) -> None
         if field == "ins" and not prefs.instruments:
             await call.answer("Select at least one instrument.", show_alert=True)
             return
-    elif field == "tim":
+    elif field == "Tim":
         if not any(getattr(prefs, a) for a in TIMING_ATTR.values()):
             await call.answer("Pick at least one alert timing.", show_alert=True)
             return
+    # No validation for "sum" — users may disable both summaries.
 
     # ---- branch: onboarded users return to Preferences; onboarding users continue ----
     if user.is_onboarded:
@@ -244,18 +267,24 @@ async def _advance(call: CallbackQuery, session, user: User, field: str) -> None
         return
 
     if field in ("cur", "ins"):
-        user.onboarding_step = "tim"
+        user.onboarding_step = "Tim"
         await session.commit()
         await _show(call, session, user, TIMING_SPEC)
         return
 
-    if field == "tim":
+    if field == "Tim":
         user.onboarding_step = "ses"
         await session.commit()
         await _show(call, session, user, SESSION_SPEC)
         return
 
     if field == "ses":
+        user.onboarding_step = "sum"
+        await session.commit()
+        await _show(call, session, user, SUMMARY_SPEC)
+        return
+
+    if field == "sum":
         await _finish(call, session, user)
 
 
@@ -267,7 +296,7 @@ async def _return_to_preferences(call: CallbackQuery, user: User) -> None:
     try:
         await call.answer("✅ Preferences updated")
     except Exception:
-        pass  # callback may already have been answered by handle_multiselect
+        pass
 
     text, markup = build_preferences_message(user)
     try:
@@ -279,11 +308,7 @@ async def _return_to_preferences(call: CallbackQuery, user: User) -> None:
 
 
 async def _finish(call: CallbackQuery, session, user: User) -> None:
-    """End of onboarding — hand off to the channel gate.
-
-    Only reachable for non-onboarded users. The guard is defence in depth —
-    _advance already intercepts onboarded users before this is called.
-    """
+    """End of onboarding — hand off to the channel gate."""
     if user.is_onboarded:
         return
 

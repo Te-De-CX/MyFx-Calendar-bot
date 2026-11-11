@@ -19,6 +19,7 @@ PREF_MENU = InlineKeyboardMarkup(inline_keyboard=[
     [InlineKeyboardButton(text="💱 Currencies", callback_data="pref:open:cur")],
     [InlineKeyboardButton(text="📈 Instruments", callback_data="pref:open:ins")],
     [InlineKeyboardButton(text="⏰ Alert Timing", callback_data="pref:open:tim")],
+    [InlineKeyboardButton(text="📬 Summaries", callback_data="pref:open:sum")],
     [InlineKeyboardButton(text="🔀 Filter Mode", callback_data="pref:mode")],
 ])
 
@@ -49,6 +50,9 @@ def build_preferences_message(user: User) -> tuple[str, InlineKeyboardMarkup]:
 
     timings = ", ".join(prefs.enabled_timings) or "—"
     sessions = ", ".join(prefs.enabled_sessions) or "—"
+    summaries = ", ".join(
+        {"daily": "Daily", "weekly": "Weekly"}[s] for s in prefs.enabled_summaries
+    ) or "—"
 
     text = (
         "📊 <b>MY PREFERENCES</b>\n\n"
@@ -59,6 +63,7 @@ def build_preferences_message(user: User) -> tuple[str, InlineKeyboardMarkup]:
         f"📌 <b>Following</b>\n   {filters}\n\n"
         f"⏰ <b>Alert timings</b>\n   {timings}\n\n"
         f"🕐 <b>Sessions</b>\n   {sessions}\n\n"
+        f"📬 <b>Summaries</b>\n   {summaries}\n\n"
         f"🌍 <b>Timezone</b>  ·  {user.timezone}\n\n"
         f"{DIVIDER}\n\n"
         "<i>Tap any option below to edit.</i>"
@@ -93,9 +98,6 @@ async def toggle_mode(call: CallbackQuery, session: AsyncSession, user: User) ->
     prefs = user.preferences
     target = "instrument" if prefs.filter_type == "currency" else "currency"
 
-    # Guard: switching to a mode with no selections creates a broken state
-    # (filter_type='instrument' with instruments={} accepts everything). Force
-    # the user to pick at least one item in the target mode first.
     if target == "instrument" and not prefs.instruments:
         await call.answer(
             "Pick at least one instrument in 📈 Instruments first, then switch.",

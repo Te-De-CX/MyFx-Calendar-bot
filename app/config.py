@@ -26,13 +26,17 @@ class Settings(BaseSettings):
     scheduler_tick: int = 30
     materialize_horizon_min: int = 65
 
+    # -------------------------------------------------------- summaries
+    # Both summaries fire at these local hours per user. Weekly fires on
+    # weekly_summary_day (0=Monday, 6=Sunday). summary_send_window_hours
+    # is a catch-up window: if the bot was down at the target hour, the
+    # summary still fires within N hours of the target.
+    daily_summary_hour: int = 7
+    weekly_summary_hour: int = 7
+    weekly_summary_day: int = 0
+    summary_send_window_hours: int = 2
+
     # -------------------------------------------------------- channel gate
-    # The bot MUST be an admin in primary_channel_handle for get_chat_member
-    # to succeed. If it isn't, the gate fails open (everyone passes) — which
-    # is the safe failure mode but defeats the gate's purpose.
-    #
-    # The secondary channel is bundled via channel_folder_url only. Membership
-    # in it is never checked. Only primary_channel_handle is verified.
     primary_channel_handle: str = "@myfxcalendar"
     primary_channel_name: str = "MyFx Calendar"
     primary_channel_description: str = (

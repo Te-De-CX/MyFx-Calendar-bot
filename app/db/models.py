@@ -72,6 +72,11 @@ class UserPreference(Base, TimestampMixin):
     session_london: Mapped[bool] = mapped_column(Boolean, default=True)
     session_new_york: Mapped[bool] = mapped_column(Boolean, default=True)
 
+    # Daily/weekly summary toggles. Both default TRUE for new and existing
+    # users. Users can disable either via Preferences or onboarding.
+    daily_summary: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    weekly_summary: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
     user: Mapped[User] = relationship(back_populates="preferences")
 
     @property
@@ -85,6 +90,13 @@ class UserPreference(Base, TimestampMixin):
         from app.constants import TRADING_SESSIONS
 
         return [s.key for s in TRADING_SESSIONS if getattr(self, s.column)]
+
+    @property
+    def enabled_summaries(self) -> list[str]:
+        return [
+            key for key, attr in (("daily", "daily_summary"), ("weekly", "weekly_summary"))
+            if getattr(self, attr)
+        ]
 
 
 class EconomicEvent(Base, TimestampMixin):

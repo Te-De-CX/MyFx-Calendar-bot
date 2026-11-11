@@ -51,24 +51,13 @@ SESSION_DESCRIPTIONS = {
 }
 
 # ---------------------------------------------------------------- currencies
-# Rendering labels for any currency that appears on an event. Covers the 9
-# majors (user-selectable) plus 6 minor currencies mapped from Finance
-# Calendar's extra country coverage (Malaysia, Korea, India, HK, Norway,
-# Sweden). Minor currencies render with their flag but are not shown in the
-# onboarding/preferences selector — users filter by major only.
 CURRENCY_LABEL = {
-    # --- majors (user-selectable) ---
     "USD": "🇺🇸 USD", "GBP": "🇬🇧 GBP", "EUR": "🇪🇺 EUR", "JPY": "🇯🇵 JPY",
     "AUD": "🇦🇺 AUD", "CAD": "🇨🇦 CAD", "CHF": "🇨🇭 CHF", "NZD": "🇳🇿 NZD",
     "CNY": "🇨🇳 CNY",
-    # --- minors (render only) ---
     "MYR": "🇲🇾 MYR", "KRW": "🇰🇷 KRW", "INR": "🇮🇳 INR",
     "HKD": "🇭🇰 HKD", "NOK": "🇳🇴 NOK", "SEK": "🇸🇪 SEK",
 }
-
-# Currencies offered in onboarding and preferences. Kept to the 9 majors so
-# the selector stays focused. Minor currencies still render properly on any
-# event that arrives — they're just not user-selectable filters.
 ALL_CURRENCIES = [
     "USD", "GBP", "EUR", "JPY", "AUD", "CAD", "CHF", "NZD", "CNY",
 ]
@@ -99,19 +88,9 @@ INSTRUMENT_LABEL = {
 ALL_INSTRUMENTS = list(INSTRUMENT_MAP.keys())
 
 INSTRUMENT_PRIORITY = [
-    "XAUUSD",
-    "EURUSD",
-    "GBPUSD",
-    "USDJPY",
-    "AUDUSD",
-    "NAS100",
-    "US30",
-    "BTCUSD",
-    "USDCAD",
-    "NZDUSD",
-    "USDCHF",
-    "SPX500",
-    "ETHUSD",
+    "XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "AUDUSD",
+    "NAS100", "US30", "BTCUSD", "USDCAD", "NZDUSD",
+    "USDCHF", "SPX500", "ETHUSD",
 ]
 
 # ---------------------------------------------------------------- channel gate
