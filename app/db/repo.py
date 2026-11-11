@@ -89,6 +89,7 @@ async def upsert_events(
         for field in (
             "event_name", "impact", "event_time",
             "forecast", "previous", "unit", "symbol", "country",
+            "currency",
         ):
             new_value = row.get(field)
             if new_value is None:

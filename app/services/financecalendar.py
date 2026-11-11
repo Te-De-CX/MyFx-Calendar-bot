@@ -3,28 +3,25 @@
 Base URL: https://www.financecalendar.com/wp-json/fc/v1
 Docs:     https://www.financecalendar.com/api/
 
-Auth: the API now requires an X-API-Key header. Register at
+Auth: X-API-Key header. Register at
 https://www.financecalendar.com/account/ to obtain one, then set
-FINANCECALENDAR_API_KEY in .env. Requests without a key return
-401 with code "api_key_required".
+FINANCECALENDAR_API_KEY in .env.
 
-Attribution: attribution to Finance Calendar is rendered in the bot's
-Help screen (see app/handlers/settings.py). Do not remove it.
+Attribution: rendered in the bot's Help screen (app/handlers/settings.py).
+Do not remove.
 
-Known provider limitations (verified against the live API):
+Known provider limitations (verified against live API):
 
-1. Some events have release_at_utc: null with all_day: true. These are
-   SKIPPED — the countdown system requires an exact UTC timestamp and must
-   never substitute midnight or a date-only value.
-2. consensus is not collected by the provider — forecast is always null.
-3. The /changes feed can return multiple records per event. Result
-   notifications are deduplicated downstream by the notifications table's
-   unique dedup_key.
-4. The /changes cursor is bound to the snapshot that produced it. If the
-   server rotates snapshots between polls, resuming from an old cursor
-   returns HTTP 409 Conflict. Recovery is handled by the sync layer
-   (app/services/sync.py) which discards the cursor and re-seeds with a
-   fresh `since` timestamp.
+1. Some events have release_at_utc: null (all_day or month-precision).
+   These are SKIPPED — the countdown system requires an exact UTC
+   timestamp and must never substitute a date-only value.
+2. consensus is not collected — forecast is always null.
+3. The /changes feed returns field-level diffs, not event snapshots.
+   Each record is {at, id, series_code, change, field, old, new}. Only
+   field == "actual" records are acted on; the value lives in change["new"].
+4. The /changes cursor is bound to its snapshot. When the server rotates
+   snapshots, resuming from an old cursor returns 409 Conflict. Recovery
+   in sync.py: discard cursor, re-seed since=now-1h, retry once.
 """
 
 import logging
@@ -55,12 +52,7 @@ class FinanceCalendarBudgetExhausted(FinanceCalendarError):
 
 
 class FinanceCalendarSnapshotStale(FinanceCalendarError):
-    """The /changes cursor points at a superseded snapshot (HTTP 409).
-
-    Recovery: discard the cursor, re-seed with `since = now - lookback`,
-    and retry. Caller (app/services/sync.py::refresh_recent_actuals) does
-    this automatically.
-    """
+    """The /changes cursor points at a superseded snapshot (HTTP 409)."""
     pass
 
 
@@ -78,20 +70,22 @@ COUNTRY_TO_CURRENCY: dict[str, str] = {
     "usa": "USD", "us": "USD",
     "united kingdom": "GBP", "uk": "GBP", "great britain": "GBP", "gb": "GBP",
     "eurozone": "EUR", "euro area": "EUR", "european union": "EUR", "eu": "EUR",
+    # Eurozone member states — full names
     "germany": "EUR", "france": "EUR", "italy": "EUR", "spain": "EUR",
     "netherlands": "EUR", "ireland": "EUR", "portugal": "EUR", "belgium": "EUR",
     "austria": "EUR", "finland": "EUR", "greece": "EUR",
+    # Eurozone member states — ISO 3166-1 alpha-2 codes (what the API
+    # actually returns). Missing before this fix, so events with
+    # country="DE", "FR", "IT", etc. fell through to NULL currency and
+    # leaked past user filters. See _country_to_currency.
+    "de": "EUR", "fr": "EUR", "it": "EUR", "es": "EUR", "nl": "EUR",
+    "ie": "EUR", "pt": "EUR", "be": "EUR", "at": "EUR", "fi": "EUR", "gr": "EUR",
     "japan": "JPY", "jp": "JPY",
     "canada": "CAD", "ca": "CAD",
     "australia": "AUD", "au": "AUD",
     "new zealand": "NZD", "nz": "NZD",
     "switzerland": "CHF", "ch": "CHF",
     "china": "CNY", "cn": "CNY",
-    # Remaining Finance Calendar countries — previously unmapped, which
-    # caused their events to render with NULL currency and be treated as
-    # currency-neutral by the matcher (they leaked to every user). Now
-    # mapped so the calendar shows the correct flag and the alert relevance
-    # line reflects the right instruments.
     "malaysia": "MYR", "my": "MYR",
     "south korea": "KRW", "korea": "KRW", "republic of korea": "KRW", "kr": "KRW",
     "india": "INR", "in": "INR",
@@ -113,15 +107,16 @@ PAGE_SIZE = 500
 class FinanceCalendarClient:
     """Thin client for Finance Calendar v1.
 
-    Auth: X-API-Key header (required as of Nov 2026).
+    Auth: X-API-Key header. The key is loaded from FINANCECALENDAR_API_KEY
+    via Settings; if empty, requests will return 401.
 
     Budget:
-      * Free tier is 250 req/day with a verified key.
-      * Monthly cap is 5000 req/month.
+      * Paid tier: 1000 req/day (per X-RateLimit-Limit).
+      * Monthly cap exposed via X-RateLimit-Monthly-Limit header (not yet
+        tracked locally — deferred until usage approaches it).
       * We cap normal operation at (daily_limit - reserved_requests).
-      * On 429 we raise FinanceCalendarRateLimited. No auto-retry.
-      * On 409 (stale /changes cursor) we raise FinanceCalendarSnapshotStale.
-        Recovery is delegated to the caller.
+      * On 429: FinanceCalendarRateLimited.
+      * On 409: FinanceCalendarSnapshotStale — caller recovers.
     """
 
     def __init__(
@@ -197,6 +192,11 @@ class FinanceCalendarClient:
         if resp.status_code == 401:
             raise FinanceCalendarError(
                 f"401 from {path}: {resp.text[:200]} — check FINANCECALENDAR_API_KEY"
+            )
+
+        if resp.status_code == 402:
+            raise FinanceCalendarError(
+                f"402 from {path}: payment required — {resp.text[:200]}"
             )
 
         if resp.status_code == 429:
