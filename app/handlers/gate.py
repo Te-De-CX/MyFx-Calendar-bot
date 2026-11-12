@@ -1,25 +1,10 @@
-"""Channel gate — shown at the end of onboarding.
-
-Flow:
-  onboarding finishes → sets step='gate' → show_gate_screen()
-  user taps Join → Telegram folder opens (joins both in one tap)
-  user taps Verify → get_chat_member(primary_channel_handle), retried 3x
-    joined       → set onboarded_at → dashboard
-    not joined   → toast + follow-up message, stay on gate
-    network err  → retry 3x, then fail-open + warn user (protect against lockout)
-
-Only the PRIMARY channel is verified. The SECONDARY channel is bundled
-via the folder link but never checked.
-"""
+"""Channel gate — shown at the end of onboarding."""
 
 import asyncio
 import logging
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import (
-    TelegramBadRequest,
-    TelegramNetworkError,
-)
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -62,9 +47,7 @@ def format_preferences_summary(user: User) -> str:
     impact_labels = [
         {"high": "High", "medium": "Medium", "low": "Low"}[key]
         for key, attr in (
-            ("high", "high_impact"),
-            ("medium", "medium_impact"),
-            ("low", "low_impact"),
+            ("high", "high_impact"), ("medium", "medium_impact"), ("low", "low_impact"),
         )
         if getattr(prefs, attr)
     ]
@@ -115,15 +98,11 @@ async def show_gate_screen(message: Message, user: User) -> None:
 
 @router.callback_query(F.data == "gate:verify")
 async def verify(call: CallbackQuery, session: AsyncSession, user: User, bot: Bot) -> None:
-    # Answer IMMEDIATELY — clears the spinner, guarantees we're within TTL.
-    # If it fails (query too old), ignore — it's cosmetic, not state-changing.
     try:
         await call.answer()
     except TelegramBadRequest:
         pass
 
-    # Already onboarded: show the dashboard so a stray re-tap can't strand
-    # the user on the gate screen without a keyboard.
     if user.is_onboarded:
         is_admin = user.telegram_id in settings.admin_id_set
         await call.message.answer(
@@ -133,10 +112,6 @@ async def verify(call: CallbackQuery, session: AsyncSession, user: User, bot: Bo
         )
         return
 
-    # Retry get_chat_member up to 3 times on transient network errors.
-    # BadRequest (CHAT_ADMIN_REQUIRED, chat not found) is NOT retried — that's
-    # an infrastructure failure, not a transient blip, and we can't fix it by
-    # waiting.
     joined: bool | None = None
     last_error: Exception | None = None
 
@@ -149,7 +124,6 @@ async def verify(call: CallbackQuery, session: AsyncSession, user: User, bot: Bo
             last_error = None
             break
         except TelegramBadRequest as exc:
-            # Bot is not admin / channel not found → can't verify, must fail-open
             last_error = exc
             joined = None
             break
@@ -158,14 +132,13 @@ async def verify(call: CallbackQuery, session: AsyncSession, user: User, bot: Bo
             if attempt < 2:
                 await asyncio.sleep(1.0 * (attempt + 1))
                 continue
-            joined = None  # all retries exhausted
+            joined = None
             break
         except Exception as exc:
             last_error = exc
             joined = None
             break
 
-    # --- Confirmed NOT joined ---
     if joined is False:
         await call.message.answer(
             f"⚠️ You haven't joined <b>{settings.primary_channel_name}</b> yet.\n\n"
@@ -174,7 +147,6 @@ async def verify(call: CallbackQuery, session: AsyncSession, user: User, bot: Bo
         )
         return
 
-    # --- Joined, OR fail-open (joined is True or None) ---
     user.onboarded_at = utcnow()
     user.onboarding_step = "done"
     await session.commit()
@@ -194,17 +166,39 @@ async def verify(call: CallbackQuery, session: AsyncSession, user: User, bot: Bo
     else:
         notice = "✅ <b>Channel verified — you're in!</b>"
 
-    # Edit the gate message to reflect the outcome
     try:
         await call.message.edit_text(notice, disable_web_page_preview=True)
     except TelegramBadRequest:
-        # If edit fails (message deleted, etc.), send a new message instead
         await call.message.answer(notice, disable_web_page_preview=True)
 
-    # Send the dashboard keyboard — this is what actually unlocks the bot
     is_admin = user.telegram_id in settings.admin_id_set
     await call.message.answer(
         "🏠 <b>Dashboard</b>\n\n"
         "Everything's one tap away. Pick an option below.",
         reply_markup=main_menu(is_admin=is_admin),
     )
+
+    # T1-A: post-gate destination prompt
+    await call.message.answer(
+        "📩 <b>Alerts will arrive in this chat by default.</b>\n\n"
+        "You can also add me to a Telegram group or channel to share alerts "
+        "with your community.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="➕ Add Destination", callback_data="dst:add")],
+            [InlineKeyboardButton(text="✅ Just personal", callback_data="gate:personal")],
+        ]),
+    )
+
+
+@router.callback_query(F.data == "gate:personal")
+async def dismiss_personal_prompt(call: CallbackQuery) -> None:
+    """User tapped '✅ Just personal' on the post-gate destination prompt."""
+    await call.answer("Got it!")
+    try:
+        await call.message.edit_text(
+            "📩 Alerts will be delivered to this chat.\n\n"
+            "You can add destinations any time via 📩 Destinations.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
+        )
+    except TelegramBadRequest:
+        pass

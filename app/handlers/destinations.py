@@ -1,13 +1,16 @@
 import logging
 
 from aiogram import Bot, F, Router
-from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import (
+    CallbackQuery, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, Message,
+)
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.constants import BTN
-from app.db.models import Destination, User
-from app.keyboards.inline import back, destination_actions, destinations_menu
+from app.db.models import Destination, User, UserPreference
+from app.keyboards.inline import back, destinations_menu
 
 log = logging.getLogger(__name__)
 router = Router(name="destinations")
@@ -19,16 +22,152 @@ CHAT_TYPE_MAP = {
 }
 
 
+# ---------------------------------------------------------------- helpers
+async def _owned(session: AsyncSession, user: User, dest_id: int) -> Destination | None:
+    dest = await session.get(Destination, dest_id)
+    if dest is None or dest.owner_id != user.id:
+        return None
+    return dest
+
+
+async def _load_prefs(session: AsyncSession, user: User) -> UserPreference | None:
+    return (
+        await session.execute(
+            select(UserPreference).where(UserPreference.user_id == user.id)
+        )
+    ).scalar_one_or_none()
+
+
+def _title(dest: Destination) -> str:
+    icon = {"personal": "👤", "group": "👥", "channel": "📢"}.get(dest.destination_type, "📩")
+    return f"{icon} {dest.chat_title or dest.destination_type}"
+
+
+def _format_personal_summary(prefs: UserPreference) -> str:
+    impacts = ", ".join(
+        k.title() for k, a in (
+            ("high", "high_impact"), ("medium", "medium_impact"), ("low", "low_impact"),
+        ) if getattr(prefs, a)
+    ) or "—"
+
+    if prefs.filter_type == "instrument":
+        following = ", ".join(prefs.instruments or []) or "—"
+    else:
+        if "__all__" in (prefs.currencies or []):
+            following = "All currencies"
+        else:
+            following = ", ".join(prefs.currencies or []) or "—"
+
+    timings = ", ".join(prefs.enabled_timings) or "—"
+
+    return (
+        f"🎯 <b>{impacts}</b> impact\n"
+        f"💱 <b>{following}</b>\n"
+        f"⏰ <b>{timings}</b>"
+    )
+
+
+def _render_detail(
+    dest: Destination, prefs: UserPreference
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Render the T4-B destination detail view (state-aware)."""
+    settings = dest.settings or {}
+    is_personal = dest.destination_type == "personal"
+    is_inherit = is_personal or settings.get("inherit", True)
+
+    if is_inherit:
+        impacts = ", ".join(
+            k.title() for k, a in (
+                ("high", "high_impact"), ("medium", "medium_impact"), ("low", "low_impact"),
+            ) if getattr(prefs, a)
+        ) or "—"
+        if prefs.filter_type == "instrument":
+            following = ", ".join(prefs.instruments or []) or "—"
+        else:
+            if "__all__" in (prefs.currencies or []):
+                following = "All currencies"
+            else:
+                following = ", ".join(prefs.currencies or []) or "—"
+        timings = ", ".join(prefs.enabled_timings) or "—"
+        sessions = ", ".join(prefs.enabled_sessions) or "—"
+        filter_label = "Inheriting from your personal preferences"
+        filter_note = "<i>Updates automatically when you change preferences.</i>"
+    else:
+        impacts = ", ".join(
+            k.title() for k in ("high", "medium", "low")
+            if k in (settings.get("impacts") or [])
+        ) or "—"
+        filter_type = settings.get("filter_type", prefs.filter_type)
+        if filter_type == "instrument":
+            following = ", ".join(settings.get("instruments") or []) or "—"
+        else:
+            currencies = settings.get("currencies") or []
+            if "__all__" in currencies:
+                following = "All currencies"
+            else:
+                following = ", ".join(currencies) or "—"
+        timings = ", ".join(settings.get("timings") or []) or "—"
+        sessions = ", ".join(settings.get("sessions") or []) or "—"
+        filter_label = "Custom filters"
+        filter_note = "<i>These apply only to this destination.</i>"
+
+    header_icon = {"personal": "👤", "group": "👥", "channel": "📢"}.get(
+        dest.destination_type, "📩"
+    )
+
+    lines = [f"{header_icon} <b>{dest.chat_title or dest.destination_type.title()}</b>", ""]
+    if not is_personal:
+        lines.append(f"Type: {dest.destination_type.title()}")
+        lines.append(f"Chat ID: <code>{dest.telegram_chat_id}</code>")
+    lines.append(f"Status: {'🟢 active' if dest.is_active else '⚪️ paused'}")
+    lines += [
+        "",
+        f"<b>Filters:</b> {filter_label}",
+        filter_note,
+        "",
+        f"🎯 <b>Impact</b> · {impacts}",
+        f"💱 <b>Following</b> · {following}",
+        f"⏰ <b>Timings</b> · {timings}",
+        f"🕐 <b>Sessions</b> · {sessions}",
+    ]
+
+    text = "\n".join(lines)
+
+    buttons = []
+    if not is_personal:
+        if is_inherit:
+            buttons.append([InlineKeyboardButton(
+                text="⚙️ Switch to custom filters",
+                callback_data=f"dst:switch_custom:{dest.id}",
+            )])
+        else:
+            buttons.append([InlineKeyboardButton(
+                text="⚙️ Change custom filters",
+                callback_data=f"dpm:menu:{dest.id}",
+            )])
+            buttons.append([InlineKeyboardButton(
+                text="🎯 Switch to inherit personal",
+                callback_data=f"dst:switch_inherit:{dest.id}",
+            )])
+        buttons.append([
+            InlineKeyboardButton(
+                text="🔕 Disable" if dest.is_active else "🔔 Enable",
+                callback_data=f"dst:toggle:{dest.id}",
+            ),
+            InlineKeyboardButton(
+                text="🗑 Remove",
+                callback_data=f"dst:remove:{dest.id}",
+            ),
+        ])
+    buttons.append([InlineKeyboardButton(text="⬅️ Back", callback_data="dst:list")])
+
+    return text, InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+# ---------------------------------------------------------------- list
 @router.message(F.text == BTN.DESTINATIONS)
 async def list_destinations(message: Message, session: AsyncSession, user: User) -> None:
-    rows = [
-        (
-            d.id,
-            _title(d),
-            d.is_active,
-        )
-        for d in user.destinations
-    ]
+    rows = [(d.id, _title(d), d.is_active) for d in user.destinations]
     await message.answer(
         "📩 <b>DESTINATIONS</b>\n\n"
         "Where should alerts be delivered?\n\n"
@@ -41,10 +180,14 @@ async def list_destinations(message: Message, session: AsyncSession, user: User)
 async def back_to_list(call: CallbackQuery, user: User) -> None:
     rows = [(d.id, _title(d), d.is_active) for d in user.destinations]
     await call.answer()
-    await call.message.edit_text(
-        "📩 <b>DESTINATIONS</b>\n\n🟢 active  ⚪️ paused",
-        reply_markup=destinations_menu(rows),
-    )
+    try:
+        await call.message.edit_text(
+            "📩 <b>DESTINATIONS</b>\n\n🟢 active  ⚪️ paused",
+            reply_markup=destinations_menu(rows),
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
 
 
 @router.callback_query(F.data == "dst:add")
@@ -55,11 +198,12 @@ async def add_destination(call: CallbackQuery) -> None:
         "1. Add me to your Telegram group or channel\n"
         "2. Grant permission to send messages\n"
         "3. Promote me to admin if it's a channel\n\n"
-        "I'll detect the destination automatically and confirm here.",
+        "I'll detect the destination automatically and send you a message here.",
         reply_markup=back("dst:list"),
     )
 
 
+# ---------------------------------------------------------------- detail
 @router.callback_query(F.data.startswith("dst:view:"))
 async def view_destination(call: CallbackQuery, session: AsyncSession, user: User) -> None:
     dest_id = int(call.data.split(":")[2])
@@ -67,18 +211,21 @@ async def view_destination(call: CallbackQuery, session: AsyncSession, user: Use
     if dest is None:
         await call.answer("Destination not found", show_alert=True)
         return
+    prefs = await _load_prefs(session, user)
+    if prefs is None:
+        await call.answer("Preferences not found", show_alert=True)
+        return
 
+    text, markup = _render_detail(dest, prefs)
     await call.answer()
-    await call.message.edit_text(
-        f"<b>{_title(dest)}</b>\n\n"
-        f"Type: {dest.destination_type}\n"
-        f"Chat ID: <code>{dest.telegram_chat_id}</code>\n"
-        f"Status: {'🟢 active' if dest.is_active else '⚪️ paused'}\n"
-        f"Filters: {'inherited from your preferences' if (dest.settings or {}).get('inherit', True) else 'custom'}",
-        reply_markup=destination_actions(dest.id, dest.is_active),
-    )
+    try:
+        await call.message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
 
 
+# ---------------------------------------------------------------- toggle
 @router.callback_query(F.data.startswith("dst:toggle:"))
 async def toggle_destination(call: CallbackQuery, session: AsyncSession, user: User) -> None:
     dest_id = int(call.data.split(":")[2])
@@ -89,9 +236,19 @@ async def toggle_destination(call: CallbackQuery, session: AsyncSession, user: U
     dest.is_active = not dest.is_active
     await session.commit()
     await call.answer("Enabled" if dest.is_active else "Paused")
-    await view_destination(call, session, user)
+
+    prefs = await _load_prefs(session, user)
+    if prefs is None:
+        return
+    text, markup = _render_detail(dest, prefs)
+    try:
+        await call.message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
 
 
+# ---------------------------------------------------------------- remove
 @router.callback_query(F.data.startswith("dst:remove:"))
 async def remove_destination(call: CallbackQuery, session: AsyncSession, user: User) -> None:
     dest_id = int(call.data.split(":")[2])
@@ -108,29 +265,95 @@ async def remove_destination(call: CallbackQuery, session: AsyncSession, user: U
     await back_to_list(call, user)
 
 
-@router.callback_query(F.data.startswith("dst:filter:"))
-async def filter_destination(call: CallbackQuery, session: AsyncSession, user: User) -> None:
+# ---------------------------------------------------------------- mode switches
+@router.callback_query(F.data.startswith("dst:switch_inherit:"))
+async def switch_to_inherit(call: CallbackQuery, session: AsyncSession, user: User) -> None:
     dest_id = int(call.data.split(":")[2])
     dest = await _owned(session, user, dest_id)
     if dest is None:
         await call.answer("Destination not found", show_alert=True)
         return
+    if dest.destination_type == "personal":
+        await call.answer("Personal chat always inherits your preferences.", show_alert=True)
+        return
 
     settings = dict(dest.settings or {})
-    settings["inherit"] = not settings.get("inherit", True)
+    settings["inherit"] = True
+    # Custom field values are preserved as dead data. If the user switches
+    # back to custom later, they resume with their previous custom config.
     dest.settings = settings
     await session.commit()
 
-    await call.answer(
-        "Now inheriting your preferences" if settings["inherit"] else "Custom filters enabled"
-    )
-    await view_destination(call, session, user)
+    await call.answer("Switched to inherit personal preferences")
+
+    prefs = await _load_prefs(session, user)
+    if prefs is None:
+        return
+    text, markup = _render_detail(dest, prefs)
+    try:
+        await call.message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
 
 
-# ------------------------------------------------------------ auto-detection
+@router.callback_query(F.data.startswith("dst:switch_custom:"))
+async def switch_to_custom(call: CallbackQuery, session: AsyncSession, user: User) -> None:
+    dest_id = int(call.data.split(":")[2])
+    dest = await _owned(session, user, dest_id)
+    if dest is None:
+        await call.answer("Destination not found", show_alert=True)
+        return
+    if dest.destination_type == "personal":
+        await call.answer(
+            "Personal chat always inherits your preferences. "
+            "Use 📊 Preferences to change them.",
+            show_alert=True,
+        )
+        return
+
+    prefs = await _load_prefs(session, user)
+    if prefs is None:
+        await call.answer("Preferences not found", show_alert=True)
+        return
+
+    settings = dict(dest.settings or {})
+    # Seed missing fields from current prefs (D1-A + D2-A).
+    # Existing custom values are preserved across mode switches.
+    if not settings.get("impacts"):
+        settings["impacts"] = [
+            k for k, a in (
+                ("high", "high_impact"), ("medium", "medium_impact"), ("low", "low_impact"),
+            ) if getattr(prefs, a)
+        ]
+    if not settings.get("currencies"):
+        settings["currencies"] = list(prefs.currencies or [])
+    if not settings.get("instruments"):
+        settings["instruments"] = list(prefs.instruments or [])
+    if not settings.get("timings"):
+        settings["timings"] = list(prefs.enabled_timings)
+    if not settings.get("sessions"):
+        settings["sessions"] = list(prefs.enabled_sessions)
+    if not settings.get("filter_type"):
+        settings["filter_type"] = prefs.filter_type
+    settings["inherit"] = False
+    dest.settings = settings
+    await session.commit()
+
+    await call.answer("Custom filters enabled")
+
+    from app.handlers.destination_preferences import render_custom_menu
+    text, markup = render_custom_menu(dest, prefs)
+    try:
+        await call.message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
+# ---------------------------------------------------------------- auto-detection
 @router.my_chat_member()
 async def on_bot_added(event: ChatMemberUpdated, session: AsyncSession, bot: Bot) -> None:
-    """Fires when the bot is added to / removed from a group or channel."""
     new_status = event.new_chat_member.status
     chat = event.chat
 
@@ -166,14 +389,15 @@ async def on_bot_added(event: ChatMemberUpdated, session: AsyncSession, bot: Bot
     if owner is None:
         return
 
-    if dest is None:
+    is_new = dest is None
+    if is_new:
         dest = Destination(
             owner_id=owner.id,
             telegram_chat_id=chat.id,
             chat_type=chat.type,
             destination_type=CHAT_TYPE_MAP[chat.type],
             chat_title=chat.title,
-            settings={"inherit": False, "impacts": ["high"], "timings": ["30m", "release"]},
+            settings={"inherit": True},  # D1-A: default to inherit personal prefs
         )
         session.add(dest)
     else:
@@ -181,26 +405,44 @@ async def on_bot_added(event: ChatMemberUpdated, session: AsyncSession, bot: Bot
         dest.is_active = True
         dest.chat_title = chat.title
     await session.commit()
+    await session.refresh(dest)
+
+    # Re-add case: brief ack, no prompt
+    if not is_new:
+        try:
+            await bot.send_message(
+                owner.telegram_id,
+                f"✅ <b>Destination reactivated</b>\n\n{_title(dest)}\n\n"
+                f"Alerts will resume per its current filters.",
+            )
+        except Exception:
+            log.warning("could not notify owner %s about reactivated destination", owner.telegram_id)
+        return
+
+    # New destination: T2-B prompt
+    prefs = await _load_prefs(session, owner)
+    if prefs is None:
+        return
+
+    prompt_text = (
+        f"✅ <b>Destination connected</b>\n\n"
+        f"{_title(dest)}\n\n"
+        f"Your personal filters currently:\n\n"
+        f"{_format_personal_summary(prefs)}\n\n"
+        f"How should alerts work in this destination?"
+    )
+    prompt_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="📋 Use these filters",
+            callback_data=f"dst:switch_inherit:{dest.id}",
+        )],
+        [InlineKeyboardButton(
+            text="⚙️ Custom for this destination",
+            callback_data=f"dst:switch_custom:{dest.id}",
+        )],
+    ])
 
     try:
-        await bot.send_message(
-            owner.telegram_id,
-            f"✅ <b>Destination connected</b>\n\n{_title(dest)}\n\n"
-            "Alerts will now be delivered here. Adjust filters under "
-            "<b>📩 Destinations</b>.",
-        )
+        await bot.send_message(owner.telegram_id, prompt_text, reply_markup=prompt_kb)
     except Exception:
         log.warning("could not notify owner %s about new destination", owner.telegram_id)
-
-
-# ------------------------------------------------------------ helpers
-async def _owned(session: AsyncSession, user: User, dest_id: int) -> Destination | None:
-    dest = await session.get(Destination, dest_id)
-    if dest is None or dest.owner_id != user.id:
-        return None
-    return dest
-
-
-def _title(dest: Destination) -> str:
-    icon = {"personal": "👤", "group": "👥", "channel": "📢"}.get(dest.destination_type, "📩")
-    return f"{icon} {dest.chat_title or dest.destination_type}"

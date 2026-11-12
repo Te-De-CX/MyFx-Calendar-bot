@@ -11,46 +11,43 @@ class Option:
 
 @dataclass
 class MultiSelectSpec:
-    key: str                       # short callback namespace, e.g. "imp"
+    key: str
     title: str
     subtitle: str
     options: list[Option]
     columns: int = 3
     done_label: str = "✅ Done"
-    allow_all: bool = False        # renders a single "All" toggle
+    allow_all: bool = False
     extra_rows: list[list[InlineKeyboardButton]] = field(default_factory=list)
-
-
-CB = "ms"
+    # Namespace prefix for callback_data. User-prefs specs use "ms" (default);
+    # destination-prefs specs use "dpms". Callers dispatch on this prefix.
+    cb_prefix: str = "ms"
+    # Optional string inserted between spec.key and value in the callback
+    # data. Destination specs set this to "<dest_id>:" so toggles know which
+    # destination to write to. Empty for user specs.
+    cb_extra: str = ""
 
 
 def render_multiselect(spec: MultiSelectSpec, selected: set[str]) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     row: list[InlineKeyboardButton] = []
+    cb_base = f"{spec.cb_prefix}:{spec.key}:{spec.cb_extra}"
 
-    # Optional "All" toggle — always shown first when the spec allows it.
     if spec.allow_all:
         mark = "✅" if "__all__" in selected else "▫️"
         rows.append([
             InlineKeyboardButton(
                 text=f"{mark} 🌎 All",
-                callback_data=f"{CB}:{spec.key}:__all__",
+                callback_data=f"{cb_base}__all__",
             )
         ])
 
-    # Individual options — always rendered, whether or not allow_all is set.
-    #
-    # BUG FIX: previously this loop was inside the `else` branch of
-    # `if spec.allow_all`. When allow_all=True (which is the case for
-    # CURRENCY_SPEC), the loop never ran, so users could only ever tap
-    # "All" — never a specific currency. Every user in the DB ended up
-    # with currencies={__all__} because it was the only choice.
     for opt in spec.options:
         mark = "✅" if opt.value in selected else "▫️"
         row.append(
             InlineKeyboardButton(
                 text=f"{mark} {opt.label}",
-                callback_data=f"{CB}:{spec.key}:{opt.value}",
+                callback_data=f"{cb_base}{opt.value}",
             )
         )
         if len(row) == spec.columns:
@@ -61,7 +58,7 @@ def render_multiselect(spec: MultiSelectSpec, selected: set[str]) -> InlineKeybo
 
     rows.extend(spec.extra_rows)
     rows.append([
-        InlineKeyboardButton(text=spec.done_label, callback_data=f"{CB}:{spec.key}:__done__")
+        InlineKeyboardButton(text=spec.done_label, callback_data=f"{cb_base}__done__")
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -101,18 +98,6 @@ def destinations_menu(rows: list[tuple[int, str, bool]]) -> InlineKeyboardMarkup
     ]
     kb.append([InlineKeyboardButton(text="➕ Add Destination", callback_data="dst:add")])
     return InlineKeyboardMarkup(inline_keyboard=kb)
-
-
-def destination_actions(dest_id: int, active: bool) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text="🔕 Disable" if active else "🔔 Enable",
-            callback_data=f"dst:toggle:{dest_id}",
-        )],
-        [InlineKeyboardButton(text="🎯 Filters", callback_data=f"dst:filter:{dest_id}")],
-        [InlineKeyboardButton(text="🗑 Remove", callback_data=f"dst:remove:{dest_id}")],
-        [InlineKeyboardButton(text="⬅️ Back", callback_data="dst:list")],
-    ])
 
 
 def back(callback: str, label: str = "⬅️ Back") -> InlineKeyboardMarkup:

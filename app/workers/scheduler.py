@@ -37,9 +37,17 @@ settings = get_settings()
 
 SESSION_STALENESS_LIMIT_SECONDS = 600
 
-BATCHABLE_NOTIFICATION_TYPES = {"1h", "30m", "15m", "5m", "release", "result"}
+# Batching rules:
+#   * Countdown warnings (1h, 30m, 15m, 5m) group by destination + timing +
+#     minute. When 3 events release at 14:30, users get one "30m" message
+#     listing all three, not three separate messages.
+#   * Release alerts are NEVER batched — each event has its own actual /
+#     forecast / previous numbers, and grouping them dilutes the signal.
+#   * Result alerts are NEVER batched — each event's actual numbers are
+#     specific to that event.
+#   * Sessions and teasers are never batched (handled by singles path).
+BATCHABLE_NOTIFICATION_TYPES = {"1h", "30m", "15m", "5m"}
 
-# Summary notification types — never batched, always sent individually.
 SUMMARY_NOTIFICATION_TYPES = {"daily_summary", "weekly_summary"}
 
 
@@ -202,15 +210,6 @@ class NotificationScheduler:
         await self._insert_ignore(session, rows)
 
     async def _materialize_summaries(self, session, now: datetime) -> None:
-        """Materialize daily/weekly summary notifications.
-
-        - Daily: fires once per user per local day, within
-          [daily_summary_hour, daily_summary_hour + summary_send_window_hours).
-        - Weekly: fires once per ISO week on weekly_summary_day (default Mon).
-        - Dedup: sum:daily:{user.id}:{dest.id}:{date} / sum:weekly:{user.id}:{dest.id}:{year-Wnn}
-        - Skips when the user has both summaries disabled.
-        - Rendering will skip messages with zero matching events (decision 2).
-        """
         stmt = (
             select(User, UserPreference, Destination)
             .join(UserPreference, UserPreference.user_id == User.id)
@@ -238,7 +237,6 @@ class NotificationScheduler:
             local_date = now_local.date()
             local_hour = now_local.hour
 
-            # --- daily ---
             if prefs.daily_summary and (
                 settings.daily_summary_hour
                 <= local_hour
@@ -253,7 +251,6 @@ class NotificationScheduler:
                     "status": "pending",
                 })
 
-            # --- weekly ---
             if (
                 prefs.weekly_summary
                 and now_local.weekday() == settings.weekly_summary_day
@@ -275,7 +272,6 @@ class NotificationScheduler:
         await self._insert_ignore(session, rows)
 
     async def _materialize_teasers(self, session, now: datetime) -> None:
-        """Daily stats preview for gate-state users."""
         cutoff = now - timedelta(days=settings.teaser_max_days)
 
         stmt = (
@@ -517,8 +513,6 @@ class NotificationScheduler:
             await session.commit()
             return
 
-        # Daily/weekly summaries respect the user's current toggle state,
-        # even if the notification was materialized earlier.
         if notification.notification_type == "daily_summary" and not prefs.daily_summary:
             notification.status = "skipped"
             notification.error = "daily summary disabled after materialization"
@@ -543,11 +537,9 @@ class NotificationScheduler:
         text, reply_markup = await self._build_text(session, notification, config, tz)
 
         if text is None:
-            # If the renderer skipped (e.g. zero matching events for summary),
-            # mark the notification skipped so it doesn't retry forever.
             if notification.notification_type in SUMMARY_NOTIFICATION_TYPES:
                 notification.status = "skipped"
-                notification.error = "no matching events for summary"
+                notification.error = "no events to summarize"
                 await session.commit()
             return
 
@@ -637,11 +629,18 @@ class NotificationScheduler:
     async def _render_daily_summary(
         self, session, notification: Notification, tz: str
     ) -> tuple[str | None, InlineKeyboardMarkup | None]:
-        """D2 template: top 3 events + counts + view-all button.
+        """D2 template with hybrid filtering.
 
-        Respects user preferences (currency/instrument/impact filters).
-        Returns (None, None) when the user has zero matching events today,
-        so the caller skips silently (decision 2).
+        Count line reflects ALL events today (any currency, unfiltered) —
+        answers "how busy is the day?". Top-3 list shows only events that
+        match the user's currency/instrument/impact preferences — answers
+        "what matters to me?". The View-all button count is the total,
+        matching the count line.
+
+        Silent skip ONLY when zero events exist today (truly quiet day).
+        When events exist but none match the user's filters, the summary is
+        still sent — the user sees the day's total and the View-all button,
+        but no Top-3 section (nothing matched).
         """
         destination = await session.get(Destination, notification.destination_id)
         if destination is None:
@@ -667,26 +666,25 @@ class NotificationScheduler:
         day_end = day_start + timedelta(days=1)
 
         raw_events = await events_between(session, day_start, day_end)
-        matched = [
-            e for e in raw_events
-            if e.currency and matching.event_matches(e, config)
-        ]
+        all_events = [e for e in raw_events if e.currency]
 
-        if not matched:
-            return None, None  # skip silently
+        if not all_events:
+            return None, None  # genuinely quiet day → silent skip
 
-        high = sum(1 for e in matched if e.impact == "high")
-        medium = sum(1 for e in matched if e.impact == "medium")
-        low = sum(1 for e in matched if e.impact == "low")
+        matched = [e for e in all_events if matching.event_matches(e, config)]
 
-        upcoming = [e for e in matched if e.event_time >= now]
-        top_events = sorted(upcoming, key=lambda e: e.event_time)[:3]
+        high = sum(1 for e in all_events if e.impact == "high")
+        medium = sum(1 for e in all_events if e.impact == "medium")
+        low = sum(1 for e in all_events if e.impact == "low")
+
+        upcoming_matched = [e for e in matched if e.event_time >= now]
+        top_events = sorted(upcoming_matched, key=lambda e: e.event_time)[:3]
 
         lines = [
             "📊 <b>Daily Market Preview</b>",
             f"<i>{now_local.strftime('%A, %d %b %Y')}</i>",
             "",
-            f"📅 <b>{len(matched)} releases scheduled today</b>",
+            f"📅 <b>{len(all_events)} releases scheduled today</b>",
             f"🔴 {high} high · 🟠 {medium} medium · 🟢 {low} low",
         ]
 
@@ -701,7 +699,7 @@ class NotificationScheduler:
         text = "\n".join(lines)
         markup = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(
-                text=f"📋 View all {len(matched)} events",
+                text=f"📋 View all {len(all_events)} events",
                 callback_data="sum:view:daily",
             )
         ]])
@@ -710,11 +708,12 @@ class NotificationScheduler:
     async def _render_weekly_summary(
         self, session, notification: Notification, tz: str
     ) -> tuple[str | None, InlineKeyboardMarkup | None]:
-        """W1 template: top 3 high-impact events + counts + view-week button.
+        """W1 template with hybrid filtering.
 
-        Weekly range is Monday 00:00 through Sunday 23:59 in the user's local
-        timezone (decision 4). Falls back to top medium-impact if there are
-        no high-impact events that week. Returns (None, None) on zero matches.
+        Count line reflects ALL events this week (unfiltered). Top-3 list
+        shows only filtered high-impact events (falls back to medium if no
+        high-impact matches). Silent skip only if zero events exist this
+        week at all.
         """
         destination = await session.get(Destination, notification.destination_id)
         if destination is None:
@@ -737,7 +736,6 @@ class NotificationScheduler:
         now = utcnow()
         now_local = now.astimezone(user_tz)
 
-        # Monday of current week (weekday: Mon=0, Sun=6)
         monday = (now_local - timedelta(days=now_local.weekday())).replace(
             hour=0, minute=0, second=0, microsecond=0
         )
@@ -745,26 +743,25 @@ class NotificationScheduler:
         sunday_end = monday + timedelta(days=6)
 
         raw_events = await events_between(session, monday, next_monday)
-        matched = [
-            e for e in raw_events
-            if e.currency and matching.event_matches(e, config)
-        ]
+        all_events = [e for e in raw_events if e.currency]
 
-        if not matched:
-            return None, None
+        if not all_events:
+            return None, None  # genuinely quiet week → silent skip
 
-        high = sum(1 for e in matched if e.impact == "high")
-        medium = sum(1 for e in matched if e.impact == "medium")
-        low = sum(1 for e in matched if e.impact == "low")
+        matched = [e for e in all_events if matching.event_matches(e, config)]
 
-        high_events = sorted(
+        high = sum(1 for e in all_events if e.impact == "high")
+        medium = sum(1 for e in all_events if e.impact == "medium")
+        low = sum(1 for e in all_events if e.impact == "low")
+
+        high_matched = sorted(
             [e for e in matched if e.impact == "high"],
             key=lambda e: e.event_time,
         )[:3]
 
-        if high_events:
+        if high_matched:
             section_title = "🔥 <b>Top high-impact this week:</b>"
-            display_events = high_events
+            display_events = high_matched
         else:
             display_events = sorted(
                 [e for e in matched if e.impact == "medium"],
@@ -776,7 +773,7 @@ class NotificationScheduler:
             "📆 <b>Weekly Market Preview</b>",
             f"<i>Week of {monday.strftime('%d %b')} – {sunday_end.strftime('%d %b %Y')}</i>",
             "",
-            f"📅 <b>{len(matched)} releases scheduled this week</b>",
+            f"📅 <b>{len(all_events)} releases scheduled this week</b>",
             f"🔴 {high} high · 🟠 {medium} medium · 🟢 {low} low",
         ]
 
@@ -792,7 +789,7 @@ class NotificationScheduler:
         text = "\n".join(lines)
         markup = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(
-                text="📋 View full week",
+                text=f"📋 View all {len(all_events)} events",
                 callback_data="sum:view:weekly",
             )
         ]])

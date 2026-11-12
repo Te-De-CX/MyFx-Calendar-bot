@@ -11,6 +11,7 @@ from app.handlers import (
     alerts,
     calendar,
     dashboard,
+    destination_preferences,
     destinations,
     fallback,
     gate,
@@ -52,8 +53,9 @@ def build_dispatcher() -> Dispatcher:
 
     dp.errors.register(_on_error)
 
-    # Order matters. The gate router sits right after onboarding so the
-    # gate:verify callback is reachable before any other router.
+    # Order matters. `destination_preferences` is registered after
+    # `destinations` so the `dst:*` callbacks reach the right handler first.
+    # `dpm:*` and `dpms:*` namespaces only exist in destination_preferences.
     dp.include_router(start.router)
     dp.include_router(onboarding.router)
     dp.include_router(gate.router)
@@ -62,6 +64,7 @@ def build_dispatcher() -> Dispatcher:
     dp.include_router(sessions.router)
     dp.include_router(preferences.router)
     dp.include_router(destinations.router)
+    dp.include_router(destination_preferences.router)
     dp.include_router(alerts.router)
     dp.include_router(admin.router)
     dp.include_router(dashboard.router)
