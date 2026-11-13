@@ -37,15 +37,8 @@ settings = get_settings()
 
 SESSION_STALENESS_LIMIT_SECONDS = 600
 
-# Batching rules:
-#   * Countdown warnings (1h, 30m, 15m, 5m) group by destination + timing +
-#     minute. When 3 events release at 14:30, users get one "30m" message
-#     listing all three, not three separate messages.
-#   * Release alerts are NEVER batched — each event has its own actual /
-#     forecast / previous numbers, and grouping them dilutes the signal.
-#   * Result alerts are NEVER batched — each event's actual numbers are
-#     specific to that event.
-#   * Sessions and teasers are never batched (handled by singles path).
+# Only countdown warnings are batched. Release and result alerts fire
+# individually because each event's actual numbers are discrete.
 BATCHABLE_NOTIFICATION_TYPES = {"1h", "30m", "15m", "5m"}
 
 SUMMARY_NOTIFICATION_TYPES = {"daily_summary", "weekly_summary"}
@@ -193,6 +186,8 @@ class NotificationScheduler:
             config = matching.resolve(destination, prefs, tz)
             for session_def in matching.session_defs(config):
                 opens_at = self._session_open(session_def, now)
+                if self._is_weekend_session_open(opens_at):
+                    continue
                 pre_at = opens_at - timedelta(minutes=SESSION_PRE_ALERT_MINUTES)
 
                 for kind, fire_at in (("pre", pre_at), ("open", opens_at)):
@@ -322,6 +317,29 @@ class NotificationScheduler:
         if candidate < base - timedelta(minutes=5):
             candidate += timedelta(days=1)
         return candidate
+
+    @staticmethod
+    def _is_weekend_session_open(opens_at_utc: datetime) -> bool:
+        """Return True if this session open should be suppressed.
+
+        Forex market closes Friday 22:00 UTC and reopens Sunday 22:00 UTC
+        (which is Monday morning Sydney time and is the market open). Sessions
+        that fall inside the closed window are suppressed.
+
+        - Saturday: any hour → suppressed
+        - Sunday: hour < 22 → suppressed (before market open)
+        - Sunday: hour >= 22 → ALLOWED (this is Sydney's market-open session)
+        - Friday: hour >= 22 → suppressed (market just closed)
+        - Mon–Thu and Friday before 22:00 → allowed
+        """
+        wd = opens_at_utc.weekday()  # Mon=0, Sun=6
+        if wd == 5:  # Saturday
+            return True
+        if wd == 6:  # Sunday
+            return opens_at_utc.hour < 22
+        if wd == 4:  # Friday
+            return opens_at_utc.hour >= 22
+        return False
 
     async def _dispatch(self, session, pending: list[Notification], now: datetime) -> None:
         if not pending:
@@ -513,6 +531,14 @@ class NotificationScheduler:
             await session.commit()
             return
 
+        # If the user onboarded between teaser materialization and dispatch,
+        # skip the teaser — they no longer need the gate CTA.
+        if notification.notification_type == "daily_teaser" and owner.is_onboarded:
+            notification.status = "skipped"
+            notification.error = "user onboarded after teaser materialized"
+            await session.commit()
+            return
+
         if notification.notification_type == "daily_summary" and not prefs.daily_summary:
             notification.status = "skipped"
             notification.error = "daily summary disabled after materialization"
@@ -570,6 +596,32 @@ class NotificationScheduler:
         notification.sent_at = now
         notification.attempts += 1
         await session.commit()
+
+        # Gate teaser follow-up: only for un-onboarded users, only after a
+        # successful teaser send. Sends a second message with join/verify
+        # buttons so the user has a one-tap path to unlock.
+        if notification.notification_type == "daily_teaser":
+            await self._send_teaser_followup(destination.telegram_chat_id)
+
+    async def _send_teaser_followup(self, chat_id: int) -> None:
+        """Send the 'join to unlock' follow-up after a daily teaser.
+
+        Uses the same gate keyboard as the onboarding gate screen — join
+        button (URL) + verify button (callback). Failure here is non-fatal:
+        the teaser was already delivered.
+        """
+        from app.handlers.gate import gate_keyboard
+
+        try:
+            await self.bot.send_message(
+                chat_id,
+                "🔓 <b>Ready to unlock your dashboard?</b>\n\n"
+                "Join our channel to activate real-time alerts, the full "
+                "economic calendar, and result notifications.",
+                reply_markup=gate_keyboard(),
+            )
+        except Exception:
+            log.warning("teaser follow-up failed for chat %s", chat_id)
 
     async def _build_text(
         self, session, notification: Notification, config, tz
@@ -629,19 +681,6 @@ class NotificationScheduler:
     async def _render_daily_summary(
         self, session, notification: Notification, tz: str
     ) -> tuple[str | None, InlineKeyboardMarkup | None]:
-        """D2 template with hybrid filtering.
-
-        Count line reflects ALL events today (any currency, unfiltered) —
-        answers "how busy is the day?". Top-3 list shows only events that
-        match the user's currency/instrument/impact preferences — answers
-        "what matters to me?". The View-all button count is the total,
-        matching the count line.
-
-        Silent skip ONLY when zero events exist today (truly quiet day).
-        When events exist but none match the user's filters, the summary is
-        still sent — the user sees the day's total and the View-all button,
-        but no Top-3 section (nothing matched).
-        """
         destination = await session.get(Destination, notification.destination_id)
         if destination is None:
             return None, None
@@ -669,7 +708,7 @@ class NotificationScheduler:
         all_events = [e for e in raw_events if e.currency]
 
         if not all_events:
-            return None, None  # genuinely quiet day → silent skip
+            return None, None
 
         matched = [e for e in all_events if matching.event_matches(e, config)]
 
@@ -708,13 +747,6 @@ class NotificationScheduler:
     async def _render_weekly_summary(
         self, session, notification: Notification, tz: str
     ) -> tuple[str | None, InlineKeyboardMarkup | None]:
-        """W1 template with hybrid filtering.
-
-        Count line reflects ALL events this week (unfiltered). Top-3 list
-        shows only filtered high-impact events (falls back to medium if no
-        high-impact matches). Silent skip only if zero events exist this
-        week at all.
-        """
         destination = await session.get(Destination, notification.destination_id)
         if destination is None:
             return None, None
@@ -746,7 +778,7 @@ class NotificationScheduler:
         all_events = [e for e in raw_events if e.currency]
 
         if not all_events:
-            return None, None  # genuinely quiet week → silent skip
+            return None, None
 
         matched = [e for e in all_events if matching.event_matches(e, config)]
 
