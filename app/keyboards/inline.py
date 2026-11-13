@@ -95,14 +95,37 @@ def destinations_menu(rows: list[tuple[int, str, bool]]) -> InlineKeyboardMarkup
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
 
-def add_destination_type_menu() -> InlineKeyboardMarkup:
-    """Type chooser shown after tapping ➕ Add Destination."""
+def add_destination_deeplink_menu(bot_username: str) -> InlineKeyboardMarkup:
+    """Deep-link menu for adding the bot to a group or channel.
+
+    Uses Telegram's native chat-picker deep links, which run on every client
+    (Desktop, Android, iOS, Web) — unlike KeyboardButtonRequestChat, whose
+    "add bot + grant rights" step is inconsistent across clients.
+
+    Channel link: ?startchannel&admin=post_messages
+      - startchannel is a bare flag; it takes no payload
+      - admin=post_messages is required for the bot to post in channels
+
+    Group link: ?startgroup=join&admin=post_messages
+      - startgroup=join (non-empty payload) suppresses the Telegram Desktop
+        bug where a bare startgroup causes a spurious /start in the group
+      - admin=post_messages ensures the bot is promoted to admin, matching
+        the "give it admin rights" requirement
+
+    bot_username must NOT include the leading '@'.
+    """
     return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="📢 Channel", callback_data="dst:add:channel"),
-            InlineKeyboardButton(text="👥 Group", callback_data="dst:add:group"),
+            InlineKeyboardButton(
+                text="📢 Add to Channel",
+                url=f"https://t.me/{bot_username}?startchannel&admin=post_messages",
+            ),
+            InlineKeyboardButton(
+                text="👥 Add to Group",
+                url=f"https://t.me/{bot_username}?startgroup=join&admin=post_messages",
+            ),
         ],
-        [InlineKeyboardButton(text="✖️ Cancel", callback_data="dst:list")],
+        [InlineKeyboardButton(text="⬅️ Back", callback_data="dst:list")],
     ])
 
 

@@ -1,4 +1,3 @@
-import asyncio
 import logging
 
 from aiogram import Bot, F, Router
@@ -9,13 +8,12 @@ from aiogram.types import (
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import get_settings
 from app.constants import BTN
 from app.db.models import Destination, User, UserPreference
 from app.keyboards.inline import (
-    add_destination_type_menu, back, destinations_menu,
+    add_destination_deeplink_menu, back, destinations_menu,
 )
-from app.keyboards.reply import CHAT_PICKER_REQUEST_ID, chat_picker_keyboard, main_menu
+from app.utils.timezones import utcnow
 
 log = logging.getLogger(__name__)
 router = Router(name="destinations")
@@ -245,243 +243,23 @@ async def back_to_list(call: CallbackQuery, user: User) -> None:
 
 # ---------------------------------------------------------------- add flow
 @router.callback_query(F.data == "dst:add")
-async def add_destination(call: CallbackQuery) -> None:
+async def add_destination(call: CallbackQuery, bot: Bot) -> None:
+    """Show the deep-link add menu.
+
+    Channel and group links open Telegram's native chat picker and prompt
+    the user to add the bot with admin rights. This works on every client.
+    """
     await call.answer()
+    me = bot.me or await bot.get_me()
     try:
         await call.message.edit_text(
             "➕ <b>ADD DESTINATION</b>\n\n"
-            "Choose the type of destination:",
-            reply_markup=add_destination_type_menu(),
+            "Choose where to send alerts:",
+            reply_markup=add_destination_deeplink_menu(me.username),
         )
     except TelegramBadRequest as exc:
         if "message is not modified" not in str(exc).lower():
             raise
-
-
-@router.callback_query(F.data == "dst:add:channel")
-async def add_channel(call: CallbackQuery) -> None:
-    await call.answer()
-    try:
-        await call.message.edit_text(
-            "📢 <b>Add a Channel</b>\n\n"
-            "Tap the button below. Telegram will open your channel list.\n\n"
-            "<b>Important:</b> after selecting the channel, you must ALSO approve "
-            "adding <b>MyFx Calendar</b> and granting <b>Post Messages</b> permission. "
-            "Look for the follow-up prompt in the picker.",
-        )
-    except TelegramBadRequest as exc:
-        if "message is not modified" not in str(exc).lower():
-            raise
-    await call.message.answer(
-        "Tap below to open the channel picker:",
-        reply_markup=chat_picker_keyboard("channel"),
-    )
-
-
-@router.callback_query(F.data == "dst:add:group")
-async def add_group(call: CallbackQuery) -> None:
-    await call.answer()
-    try:
-        await call.message.edit_text(
-            "👥 <b>Add a Group</b>\n\n"
-            "Tap the button below. Telegram will open your group list.\n\n"
-            "<b>Important:</b> after selecting the group, you must ALSO approve "
-            "adding <b>MyFx Calendar</b>. Look for the follow-up prompt in the picker.",
-        )
-    except TelegramBadRequest as exc:
-        if "message is not modified" not in str(exc).lower():
-            raise
-    await call.message.answer(
-        "Tap below to open the group picker:",
-        reply_markup=chat_picker_keyboard("group"),
-    )
-
-
-# ---------------------------------------------------------------- chat_shared
-@router.message(F.chat_shared)
-async def handle_chat_shared(
-    message: Message, session: AsyncSession, user: User, bot: Bot
-) -> None:
-    """Handle a chat selected via the native picker (KeyboardButtonRequestChat).
-
-    The picker returns chat_shared as soon as the user selects a chat, but the
-    separate "add bot + grant rights" approval step depends on the client and
-    may be silently skipped. When that happens, chat_shared fires but
-    my_chat_member (on_bot_added) never does, so the bot isn't actually added.
-
-    We poll the destinations table for up to 10s to catch on_bot_added. If it
-    doesn't appear, we show a manual fallback with a verify button so the user
-    can add the bot through the Telegram client and then confirm.
-    """
-    shared = message.chat_shared
-    if shared is None or shared.request_id != CHAT_PICKER_REQUEST_ID:
-        return
-
-    is_admin = user.telegram_id in get_settings().admin_id_set
-    chat_id = shared.chat_id
-
-    if not chat_id:
-        await message.answer(
-            "⚠️ <b>Couldn't complete setup</b>\n\n"
-            "The bot wasn't added to the chat. Please try again.",
-            reply_markup=main_menu(is_admin=is_admin),
-        )
-        return
-
-    # Poll for the destination row (created by on_bot_added).
-    dest: Destination | None = None
-    for _ in range(10):
-        dest = (
-            await session.execute(
-                select(Destination).where(Destination.telegram_chat_id == chat_id)
-            )
-        ).scalar_one_or_none()
-        if dest is not None:
-            break
-        await asyncio.sleep(1.0)
-        await session.commit()
-
-    if dest is not None:
-        # on_bot_added created the destination and sent T2-B. Just reset keyboard.
-        await message.answer(
-            "🏠 Dashboard",
-            reply_markup=main_menu(is_admin=is_admin),
-        )
-        return
-
-    # Fallback — bot wasn't added. Show manual steps + verify button.
-    await message.answer(
-        "⚠️ <b>Almost there</b>\n\n"
-        "You selected a chat, but <b>@Myfxcalendarbot</b> hasn't been added to it yet.\n\n"
-        "The picker's &quot;add bot&quot; step was skipped or dismissed. "
-        "Please complete it manually:\n\n"
-        "<b>1.</b> Open the chat on Telegram\n"
-        "<b>2.</b> Go to <b>Administrators</b> → <b>Add Administrator</b>\n"
-        "<b>3.</b> Search <b>@Myfxcalendarbot</b>\n"
-        "<b>4.</b> Grant <b>Post Messages</b> permission (channels only)\n"
-        "<b>5.</b> Tap <b>✅ I've added it</b> below\n\n"
-        "<i>Once added, I'll detect it and unlock the destination.</i>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(
-                text="✅ I've added it",
-                callback_data=f"dst:check:{chat_id}",
-            )],
-            [InlineKeyboardButton(
-                text="🔄 Try picker again",
-                callback_data="dst:add",
-            )],
-        ]),
-    )
-    await message.answer(
-        "🏠 Dashboard",
-        reply_markup=main_menu(is_admin=is_admin),
-    )
-
-
-@router.callback_query(F.data.startswith("dst:check:"))
-async def verify_manual_add(
-    call: CallbackQuery, session: AsyncSession, user: User, bot: Bot
-) -> None:
-    """User tapped 'I've added it' after manually adding the bot.
-
-    Two paths:
-      1. on_bot_added fired (destination row exists) → success, just confirm
-      2. on_bot_added missed but bot IS in chat → create row now, send T2-B
-      3. Neither → bot still not in chat, guide user again
-    """
-    chat_id = int(call.data.split(":")[2])
-    await call.answer("Checking...")
-
-    is_admin = user.telegram_id in get_settings().admin_id_set
-
-    # Path 1: destination row exists (on_bot_added fired)
-    dest = (
-        await session.execute(
-            select(Destination).where(Destination.telegram_chat_id == chat_id)
-        )
-    ).scalar_one_or_none()
-
-    if dest is not None:
-        await call.message.answer(
-            "✅ <b>Destination confirmed</b>\n\n"
-            "Check the message above for filter options.",
-            reply_markup=main_menu(is_admin=is_admin),
-        )
-        return
-
-    # Path 2: check if bot is in chat via get_chat_member
-    me = bot.me or await bot.get_me()
-    try:
-        member = await bot.get_chat_member(chat_id, me.id)
-    except TelegramBadRequest as exc:
-        log.warning("verify_manual_add: get_chat_member failed for %s: %s", chat_id, exc)
-        member = None
-
-    if member is not None and member.status in {"member", "administrator", "creator"}:
-        # Bot IS in chat but on_bot_added missed. Create row manually.
-        try:
-            chat = await bot.get_chat(chat_id)
-        except TelegramBadRequest as exc:
-            await call.message.answer(
-                f"⚠️ Can't fetch chat info: <i>{exc}</i>\n\n"
-                "Please try again in a moment.",
-                reply_markup=main_menu(is_admin=is_admin),
-            )
-            return
-
-        dest, is_new = await _create_or_reactivate(
-            session, user, chat.id, chat.type, chat.title,
-        )
-
-        prefs = await _load_prefs(session, user)
-        if is_new and prefs is not None:
-            await call.message.answer(
-                f"✅ <b>Destination connected</b>\n\n"
-                f"{_title(dest)}\n\n"
-                f"Your personal filters currently:\n\n"
-                f"{_format_personal_summary(prefs)}\n\n"
-                f"How should alerts work in this destination?",
-                reply_markup=_t2b_prompt_kb(dest.id),
-            )
-        else:
-            await call.message.answer(
-                f"✅ <b>Destination connected</b>\n\n{_title(dest)}",
-            )
-        await call.message.answer(
-            "🏠 Dashboard",
-            reply_markup=main_menu(is_admin=is_admin),
-        )
-        return
-
-    # Path 3: bot genuinely not in chat. Guide user again.
-    if member is not None and member.status in {"left", "kicked"}:
-        reason = (
-            f"The bot is not in chat <code>{chat_id}</code>."
-        )
-    else:
-        reason = (
-            f"I still can't detect the bot in that chat.\n\n"
-            "Please complete ALL steps:\n"
-            "<b>1.</b> Open the chat\n"
-            "<b>2.</b> Administrators → Add Administrator\n"
-            "<b>3.</b> Search @Myfxcalendarbot and add it\n"
-            "<b>4.</b> Grant Post Messages permission (channels)\n"
-            "<b>5.</b> Tap the button below again"
-        )
-
-    await call.message.answer(
-        f"⚠️ <b>Not detected yet</b>\n\n{reason}",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(
-                text="✅ I've added it (try again)",
-                callback_data=f"dst:check:{chat_id}",
-            )],
-            [InlineKeyboardButton(
-                text="🔄 Try picker again",
-                callback_data="dst:add",
-            )],
-        ]),
-    )
 
 
 # ---------------------------------------------------------------- detail
@@ -631,6 +409,13 @@ async def switch_to_custom(call: CallbackQuery, session: AsyncSession, user: Use
 # ---------------------------------------------------------------- auto-detection
 @router.my_chat_member()
 async def on_bot_added(event: ChatMemberUpdated, session: AsyncSession, bot: Bot) -> None:
+    """Fires when the bot is added to / removed from a group or channel.
+
+    For deep-link adds, this is the only event — Telegram sends one
+    my_chat_member update with the final status. For some client quirks
+    (or manual re-adds), it may fire twice (member → administrator).
+    The 60s suppression below handles the double-fire case silently.
+    """
     new_status = event.new_chat_member.status
     chat = event.chat
 
@@ -665,17 +450,26 @@ async def on_bot_added(event: ChatMemberUpdated, session: AsyncSession, bot: Bot
     )
 
     if not is_new:
-        try:
-            await bot.send_message(
-                owner.telegram_id,
-                f"✅ <b>Destination reactivated</b>\n\n{_title(dest)}\n\n"
-                f"Alerts will resume per its current filters.",
-            )
-        except Exception:
-            log.warning(
-                "could not notify owner %s about reactivated destination",
-                owner.telegram_id,
-            )
+        # Suppress duplicate reactivate messages from a member→administrator
+        # double-fire within 60s of creation.
+        age_seconds = 999.0
+        if dest.created_at is not None:
+            try:
+                age_seconds = (utcnow() - dest.created_at).total_seconds()
+            except Exception:
+                pass
+        if age_seconds >= 60:
+            try:
+                await bot.send_message(
+                    owner.telegram_id,
+                    f"✅ <b>Destination reactivated</b>\n\n{_title(dest)}\n\n"
+                    f"Alerts will resume per its current filters.",
+                )
+            except Exception:
+                log.warning(
+                    "could not notify owner %s about reactivated destination",
+                    owner.telegram_id,
+                )
         return
 
     prefs = await _load_prefs(session, owner)
