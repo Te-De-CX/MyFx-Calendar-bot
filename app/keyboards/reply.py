@@ -1,6 +1,16 @@
-from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
+from aiogram.types import (
+    ChatAdministratorRights,
+    KeyboardButton,
+    KeyboardButtonRequestChat,
+    ReplyKeyboardMarkup,
+)
 
 from app.constants import BTN
+
+# Used as the request_id in KeyboardButtonRequestChat. Echoed back in
+# ChatShared.request_id so we can validate that a chat_shared message came
+# from our own picker (not some other bot feature).
+CHAT_PICKER_REQUEST_ID = 1
 
 
 def main_menu(*, is_admin: bool = False) -> ReplyKeyboardMarkup:
@@ -28,4 +38,65 @@ def cancel_menu() -> ReplyKeyboardMarkup:
         keyboard=[[KeyboardButton(text="✖️ Cancel")]],
         resize_keyboard=True,
         is_persistent=True,
+    )
+
+
+def chat_picker_keyboard(chat_type: str) -> ReplyKeyboardMarkup:
+    """Reply keyboard with a native Telegram chat picker button.
+
+    chat_type="channel"
+      → picker filtered to channels the user created.
+      → bot requests can_post_messages admin right (required to post in channels).
+      → Telegram prompts user: "Add bot + grant Post Messages" in one flow.
+
+    chat_type="group"
+      → picker filtered to groups/supergroups the user created.
+      → no admin rights requested (regular members can post by default).
+      → Telegram prompts user: "Add bot to this group".
+
+    The picker shows only chats created by the current user, which guarantees
+    they have permission to add bots and (for channels) promote to admin.
+    """
+    is_channel = chat_type == "channel"
+
+    # For channels the bot needs can_post_messages to send anything at all.
+    # For groups no admin rights are required — any member can post by default.
+    bot_rights = (
+        ChatAdministratorRights(
+            is_anonymous=False,
+            can_manage_chat=False,
+            can_delete_messages=False,
+            can_manage_video_chats=False,
+            can_restrict_members=False,
+            can_promote_members=False,
+            can_change_info=False,
+            can_invite_users=False,
+            can_post_messages=True,
+            can_edit_messages=False,
+            can_pin_messages=False,
+            can_manage_topics=False,
+        )
+        if is_channel
+        else None
+    )
+
+    request_chat = KeyboardButtonRequestChat(
+        request_id=CHAT_PICKER_REQUEST_ID,
+        chat_is_channel=is_channel,
+        chat_is_created=True,
+        bot_administrator_rights=bot_rights,
+        bot_is_member=False,
+        request_title=True,
+        request_username=False,
+    )
+
+    label = "📢 Choose Channel" if is_channel else "👥 Choose Group"
+
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=label, request_chat=request_chat)],
+            [KeyboardButton(text="✖️ Cancel")],
+        ],
+        resize_keyboard=True,
+        one_time_keyboard=True,
     )

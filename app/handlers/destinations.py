@@ -8,9 +8,13 @@ from aiogram.types import (
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.constants import BTN
 from app.db.models import Destination, User, UserPreference
-from app.keyboards.inline import back, destinations_menu
+from app.keyboards.inline import (
+    add_destination_type_menu, back, destinations_menu,
+)
+from app.keyboards.reply import CHAT_PICKER_REQUEST_ID, chat_picker_keyboard, main_menu
 
 log = logging.getLogger(__name__)
 router = Router(name="destinations")
@@ -65,6 +69,60 @@ def _format_personal_summary(prefs: UserPreference) -> str:
         f"💱 <b>{following}</b>\n"
         f"⏰ <b>{timings}</b>"
     )
+
+
+async def _create_or_reactivate(
+    session: AsyncSession,
+    owner: User,
+    chat_id: int,
+    chat_type: str,
+    chat_title: str | None,
+) -> tuple[Destination, bool]:
+    """Create or reactivate a destination. Returns (dest, is_new).
+
+    Shared by the manual-add path (my_chat_member) and the picker path
+    (chat_shared). Reassigns owner on reactivation — matches the pre-existing
+    on_bot_added behavior when a bot is removed and re-added by a different
+    user.
+    """
+    existing = (
+        await session.execute(
+            select(Destination).where(Destination.telegram_chat_id == chat_id)
+        )
+    ).scalar_one_or_none()
+
+    is_new = existing is None
+    if is_new:
+        dest = Destination(
+            owner_id=owner.id,
+            telegram_chat_id=chat_id,
+            chat_type=chat_type,
+            destination_type=CHAT_TYPE_MAP.get(chat_type, "group"),
+            chat_title=chat_title,
+            settings={"inherit": True},
+        )
+        session.add(dest)
+    else:
+        dest = existing
+        dest.owner_id = owner.id
+        dest.is_active = True
+        dest.chat_title = chat_title
+    await session.commit()
+    await session.refresh(dest)
+    return dest, is_new
+
+
+def _t2b_prompt_kb(dest_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="📋 Use these filters",
+            callback_data=f"dst:switch_inherit:{dest_id}",
+        )],
+        [InlineKeyboardButton(
+            text="⚙️ Custom for this destination",
+            callback_data=f"dst:switch_custom:{dest_id}",
+        )],
+    ])
 
 
 def _render_detail(
@@ -190,17 +248,174 @@ async def back_to_list(call: CallbackQuery, user: User) -> None:
             raise
 
 
+# ---------------------------------------------------------------- add flow
 @router.callback_query(F.data == "dst:add")
 async def add_destination(call: CallbackQuery) -> None:
     await call.answer()
-    await call.message.edit_text(
-        "➕ <b>ADD DESTINATION</b>\n\n"
-        "1. Add me to your Telegram group or channel\n"
-        "2. Grant permission to send messages\n"
-        "3. Promote me to admin if it's a channel\n\n"
-        "I'll detect the destination automatically and send you a message here.",
-        reply_markup=back("dst:list"),
+    try:
+        await call.message.edit_text(
+            "➕ <b>ADD DESTINATION</b>\n\n"
+            "Choose the type of destination:",
+            reply_markup=add_destination_type_menu(),
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
+@router.callback_query(F.data == "dst:add:channel")
+async def add_channel(call: CallbackQuery) -> None:
+    await call.answer()
+    try:
+        await call.message.edit_text(
+            "📢 <b>Add a Channel</b>\n\n"
+            "Tap the button below. Telegram will open your channel list.\n\n"
+            "When you select a channel, Telegram will ask you to:\n"
+            "1. Add <b>MyFx Calendar</b> to the channel\n"
+            "2. Grant <b>Post Messages</b> admin rights\n\n"
+            "Approve both to complete setup.",
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+    await call.message.answer(
+        "Tap below to open the channel picker:",
+        reply_markup=chat_picker_keyboard("channel"),
     )
+
+
+@router.callback_query(F.data == "dst:add:group")
+async def add_group(call: CallbackQuery) -> None:
+    await call.answer()
+    try:
+        await call.message.edit_text(
+            "👥 <b>Add a Group</b>\n\n"
+            "Tap the button below. Telegram will open your group list.\n\n"
+            "When you select a group, Telegram will ask you to add "
+            "<b>MyFx Calendar</b>. Approve to complete setup.",
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+    await call.message.answer(
+        "Tap below to open the group picker:",
+        reply_markup=chat_picker_keyboard("group"),
+    )
+
+
+# ---------------------------------------------------------------- chat_shared
+@router.message(F.chat_shared)
+async def handle_chat_shared(
+    message: Message, session: AsyncSession, user: User, bot: Bot
+) -> None:
+    """Handle a chat selected via the native picker (KeyboardButtonRequestChat).
+
+    Flow: user taps picker button → selects chat → approves adding bot
+    → Telegram sends this message with ChatShared payload.
+    """
+    shared = message.chat_shared
+    if shared is None or shared.request_id != CHAT_PICKER_REQUEST_ID:
+        return
+
+    is_admin = user.telegram_id in get_settings().admin_id_set
+    chat_id = shared.chat_id
+
+    # Bot couldn't be added / user denied the approval
+    if not chat_id:
+        await message.answer(
+            "⚠️ <b>Couldn't complete setup</b>\n\n"
+            "It looks like the bot wasn't added to the chat. "
+            "Please try again and approve adding the bot.",
+            reply_markup=main_menu(is_admin=is_admin),
+        )
+        return
+
+    # Fetch chat info
+    try:
+        chat = await bot.get_chat(chat_id)
+    except TelegramBadRequest as exc:
+        log.warning("get_chat failed for chat_id=%s: %s", chat_id, exc)
+        await message.answer(
+            "⚠️ <b>Chat inaccessible</b>\n\n"
+            "I can't access this chat. Please add me manually:\n\n"
+            "1. Open the chat\n"
+            "2. Add me as a member\n"
+            "3. For channels: promote me to admin with "
+            "<b>Post Messages</b> permission\n"
+            "4. Come back and tap ➕ Add Destination again",
+            reply_markup=main_menu(is_admin=is_admin),
+        )
+        return
+
+    # Verify bot status matches chat type
+    me = bot.me or await bot.get_me()
+    try:
+        bot_member = await bot.get_chat_member(chat_id, me.id)
+    except TelegramBadRequest:
+        bot_member = None
+
+    if chat.type == "channel":
+        if bot_member is None or bot_member.status not in {"administrator", "creator"}:
+            await message.answer(
+                "⚠️ <b>Admin rights required</b>\n\n"
+                f"I need <b>Post Messages</b> admin rights in "
+                f"<b>{chat.title or chat_id}</b>.\n\n"
+                "Please:\n"
+                "1. Open the channel\n"
+                "2. Promote me to admin\n"
+                "3. Grant <b>Post Messages</b> permission\n"
+                "4. Come back and tap ➕ Add Destination again",
+                reply_markup=main_menu(is_admin=is_admin),
+            )
+            return
+    elif chat.type in {"group", "supergroup"}:
+        if bot_member is None or bot_member.status not in {
+            "member", "administrator", "creator",
+        }:
+            await message.answer(
+                "⚠️ <b>Bot not in group</b>\n\n"
+                f"I'm not a member of <b>{chat.title or chat_id}</b>.\n\n"
+                "Please try again and approve adding me to the group.",
+                reply_markup=main_menu(is_admin=is_admin),
+            )
+            return
+    else:
+        await message.answer(
+            f"⚠️ Unsupported chat type: {chat.type}",
+            reply_markup=main_menu(is_admin=is_admin),
+        )
+        return
+
+    # Create or reactivate the destination
+    dest, is_new = await _create_or_reactivate(
+        session, user, chat.id, chat.type, chat.title,
+    )
+
+    # Reset the reply keyboard (removes the one-time picker keyboard)
+    # and either send the T2-B prompt (if on_bot_added hasn't already done
+    # so) or just confirm the picker selection.
+    if is_new:
+        prefs = await _load_prefs(session, user)
+        if prefs is not None:
+            await message.answer(
+                f"✅ <b>Destination connected</b>\n\n"
+                f"{_title(dest)}\n\n"
+                f"Your personal filters currently:\n\n"
+                f"{_format_personal_summary(prefs)}\n\n"
+                f"How should alerts work in this destination?",
+                reply_markup=_t2b_prompt_kb(dest.id),
+            )
+        await message.answer(
+            "🏠 Dashboard",
+            reply_markup=main_menu(is_admin=is_admin),
+        )
+    else:
+        # on_bot_added already created the destination and sent T2-B.
+        # Just reset the reply keyboard.
+        await message.answer(
+            "🏠 Dashboard",
+            reply_markup=main_menu(is_admin=is_admin),
+        )
 
 
 # ---------------------------------------------------------------- detail
@@ -279,8 +494,6 @@ async def switch_to_inherit(call: CallbackQuery, session: AsyncSession, user: Us
 
     settings = dict(dest.settings or {})
     settings["inherit"] = True
-    # Custom field values are preserved as dead data. If the user switches
-    # back to custom later, they resume with their previous custom config.
     dest.settings = settings
     await session.commit()
 
@@ -318,8 +531,6 @@ async def switch_to_custom(call: CallbackQuery, session: AsyncSession, user: Use
         return
 
     settings = dict(dest.settings or {})
-    # Seed missing fields from current prefs (D1-A + D2-A).
-    # Existing custom values are preserved across mode switches.
     if not settings.get("impacts"):
         settings["impacts"] = [
             k for k, a in (
@@ -354,6 +565,14 @@ async def switch_to_custom(call: CallbackQuery, session: AsyncSession, user: Use
 # ---------------------------------------------------------------- auto-detection
 @router.my_chat_member()
 async def on_bot_added(event: ChatMemberUpdated, session: AsyncSession, bot: Bot) -> None:
+    """Fires when the bot is added to / removed from a group or channel.
+
+    This handles both manual adds (user opens chat, searches for the bot,
+    adds it) and picker adds (user selected the chat via chat_picker_keyboard).
+    The picker path also fires chat_shared separately; handle_chat_shared
+    just resets the reply keyboard in that case, since the destination is
+    created here first.
+    """
     new_status = event.new_chat_member.status
     chat = event.chat
 
@@ -368,16 +587,10 @@ async def on_bot_added(event: ChatMemberUpdated, session: AsyncSession, bot: Bot
             await session.commit()
         return
 
-    if new_status not in {"member", "administrator"}:
+    if new_status not in {"member", "administrator", "creator"}:
         return
     if chat.type not in CHAT_TYPE_MAP:
         return
-
-    dest = (
-        await session.execute(
-            select(Destination).where(Destination.telegram_chat_id == chat.id)
-        )
-    ).scalar_one_or_none()
 
     owner_id = event.from_user.id if event.from_user else None
     if owner_id is None:
@@ -389,25 +602,10 @@ async def on_bot_added(event: ChatMemberUpdated, session: AsyncSession, bot: Bot
     if owner is None:
         return
 
-    is_new = dest is None
-    if is_new:
-        dest = Destination(
-            owner_id=owner.id,
-            telegram_chat_id=chat.id,
-            chat_type=chat.type,
-            destination_type=CHAT_TYPE_MAP[chat.type],
-            chat_title=chat.title,
-            settings={"inherit": True},  # D1-A: default to inherit personal prefs
-        )
-        session.add(dest)
-    else:
-        dest.owner_id = owner.id
-        dest.is_active = True
-        dest.chat_title = chat.title
-    await session.commit()
-    await session.refresh(dest)
+    dest, is_new = await _create_or_reactivate(
+        session, owner, chat.id, chat.type, chat.title,
+    )
 
-    # Re-add case: brief ack, no prompt
     if not is_new:
         try:
             await bot.send_message(
@@ -416,10 +614,12 @@ async def on_bot_added(event: ChatMemberUpdated, session: AsyncSession, bot: Bot
                 f"Alerts will resume per its current filters.",
             )
         except Exception:
-            log.warning("could not notify owner %s about reactivated destination", owner.telegram_id)
+            log.warning(
+                "could not notify owner %s about reactivated destination",
+                owner.telegram_id,
+            )
         return
 
-    # New destination: T2-B prompt
     prefs = await _load_prefs(session, owner)
     if prefs is None:
         return
@@ -431,18 +631,15 @@ async def on_bot_added(event: ChatMemberUpdated, session: AsyncSession, bot: Bot
         f"{_format_personal_summary(prefs)}\n\n"
         f"How should alerts work in this destination?"
     )
-    prompt_kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text="📋 Use these filters",
-            callback_data=f"dst:switch_inherit:{dest.id}",
-        )],
-        [InlineKeyboardButton(
-            text="⚙️ Custom for this destination",
-            callback_data=f"dst:switch_custom:{dest.id}",
-        )],
-    ])
 
     try:
-        await bot.send_message(owner.telegram_id, prompt_text, reply_markup=prompt_kb)
+        await bot.send_message(
+            owner.telegram_id,
+            prompt_text,
+            reply_markup=_t2b_prompt_kb(dest.id),
+        )
     except Exception:
-        log.warning("could not notify owner %s about new destination", owner.telegram_id)
+        log.warning(
+            "could not notify owner %s about new destination",
+            owner.telegram_id,
+        )

@@ -19,12 +19,7 @@ class MultiSelectSpec:
     done_label: str = "✅ Done"
     allow_all: bool = False
     extra_rows: list[list[InlineKeyboardButton]] = field(default_factory=list)
-    # Namespace prefix for callback_data. User-prefs specs use "ms" (default);
-    # destination-prefs specs use "dpms". Callers dispatch on this prefix.
     cb_prefix: str = "ms"
-    # Optional string inserted between spec.key and value in the callback
-    # data. Destination specs set this to "<dest_id>:" so toggles know which
-    # destination to write to. Empty for user specs.
     cb_extra: str = ""
 
 
@@ -98,6 +93,17 @@ def destinations_menu(rows: list[tuple[int, str, bool]]) -> InlineKeyboardMarkup
     ]
     kb.append([InlineKeyboardButton(text="➕ Add Destination", callback_data="dst:add")])
     return InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+def add_destination_type_menu() -> InlineKeyboardMarkup:
+    """Type chooser shown after tapping ➕ Add Destination."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="📢 Channel", callback_data="dst:add:channel"),
+            InlineKeyboardButton(text="👥 Group", callback_data="dst:add:group"),
+        ],
+        [InlineKeyboardButton(text="✖️ Cancel", callback_data="dst:list")],
+    ])
 
 
 def back(callback: str, label: str = "⬅️ Back") -> InlineKeyboardMarkup:
