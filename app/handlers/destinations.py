@@ -1,3 +1,4 @@
+import asyncio
 import logging
 
 from aiogram import Bot, F, Router
@@ -78,13 +79,7 @@ async def _create_or_reactivate(
     chat_type: str,
     chat_title: str | None,
 ) -> tuple[Destination, bool]:
-    """Create or reactivate a destination. Returns (dest, is_new).
-
-    Shared by the manual-add path (my_chat_member) and the picker path
-    (chat_shared). Reassigns owner on reactivation — matches the pre-existing
-    on_bot_added behavior when a bot is removed and re-added by a different
-    user.
-    """
+    """Create or reactivate a destination. Returns (dest, is_new)."""
     existing = (
         await session.execute(
             select(Destination).where(Destination.telegram_chat_id == chat_id)
@@ -310,8 +305,13 @@ async def handle_chat_shared(
 ) -> None:
     """Handle a chat selected via the native picker (KeyboardButtonRequestChat).
 
-    Flow: user taps picker button → selects chat → approves adding bot
-    → Telegram sends this message with ChatShared payload.
+    Timeline race: chat_shared and my_chat_member arrive as two separate
+    updates triggered by the same picker approval. They can arrive in either
+    order. When chat_shared lands first, get_chat(chat_id) fails because the
+    bot isn't a member yet. Rather than retry get_chat, we poll the DB for the
+    destination row that on_bot_added creates. If it appears, everything is
+    fine. If it doesn't appear within 5s, the user probably denied the add
+    prompt and no destination was ever created.
     """
     shared = message.chat_shared
     if shared is None or shared.request_id != CHAT_PICKER_REQUEST_ID:
@@ -324,98 +324,50 @@ async def handle_chat_shared(
     if not chat_id:
         await message.answer(
             "⚠️ <b>Couldn't complete setup</b>\n\n"
-            "It looks like the bot wasn't added to the chat. "
-            "Please try again and approve adding the bot.",
+            "The bot wasn't added to the chat. Please try again:\n\n"
+            "1. Tap ➕ Add Destination → Channel (or Group)\n"
+            "2. Select the chat\n"
+            "3. Approve <b>both</b>: add the bot AND grant the required permission",
             reply_markup=main_menu(is_admin=is_admin),
         )
         return
 
-    # Fetch chat info
-    try:
-        chat = await bot.get_chat(chat_id)
-    except TelegramBadRequest as exc:
-        log.warning("get_chat failed for chat_id=%s: %s", chat_id, exc)
-        await message.answer(
-            "⚠️ <b>Chat inaccessible</b>\n\n"
-            "I can't access this chat. Please add me manually:\n\n"
-            "1. Open the chat\n"
-            "2. Add me as a member\n"
-            "3. For channels: promote me to admin with "
-            "<b>Post Messages</b> permission\n"
-            "4. Come back and tap ➕ Add Destination again",
-            reply_markup=main_menu(is_admin=is_admin),
-        )
-        return
-
-    # Verify bot status matches chat type
-    me = bot.me or await bot.get_me()
-    try:
-        bot_member = await bot.get_chat_member(chat_id, me.id)
-    except TelegramBadRequest:
-        bot_member = None
-
-    if chat.type == "channel":
-        if bot_member is None or bot_member.status not in {"administrator", "creator"}:
-            await message.answer(
-                "⚠️ <b>Admin rights required</b>\n\n"
-                f"I need <b>Post Messages</b> admin rights in "
-                f"<b>{chat.title or chat_id}</b>.\n\n"
-                "Please:\n"
-                "1. Open the channel\n"
-                "2. Promote me to admin\n"
-                "3. Grant <b>Post Messages</b> permission\n"
-                "4. Come back and tap ➕ Add Destination again",
-                reply_markup=main_menu(is_admin=is_admin),
+    # Poll for the destination row. on_bot_added (my_chat_member) creates it.
+    # The two updates race, so we wait up to 5 seconds for it to appear.
+    dest: Destination | None = None
+    for attempt in range(5):
+        dest = (
+            await session.execute(
+                select(Destination).where(Destination.telegram_chat_id == chat_id)
             )
-            return
-    elif chat.type in {"group", "supergroup"}:
-        if bot_member is None or bot_member.status not in {
-            "member", "administrator", "creator",
-        }:
-            await message.answer(
-                "⚠️ <b>Bot not in group</b>\n\n"
-                f"I'm not a member of <b>{chat.title or chat_id}</b>.\n\n"
-                "Please try again and approve adding me to the group.",
-                reply_markup=main_menu(is_admin=is_admin),
-            )
-            return
-    else:
+        ).scalar_one_or_none()
+        if dest is not None:
+            break
+        await asyncio.sleep(1.0)
+        await session.commit()  # refresh session state, drop stale snapshot
+
+    if dest is None:
+        # Bot never joined the chat — user likely denied the picker approval
         await message.answer(
-            f"⚠️ Unsupported chat type: {chat.type}",
+            "⚠️ <b>Bot wasn't added</b>\n\n"
+            "I couldn't detect that I was added to the chat. Please try again:\n\n"
+            "1. Tap ➕ Add Destination → Channel (or Group)\n"
+            "2. Select the chat\n"
+            "3. Approve <b>both</b> prompts (add bot + grant admin rights)\n\n"
+            "Or add me manually: open the chat → Administrators → "
+            "Add Administrator → search <b>@Myfxcalendarbot</b>.",
             reply_markup=main_menu(is_admin=is_admin),
         )
         return
 
-    # Create or reactivate the destination
-    dest, is_new = await _create_or_reactivate(
-        session, user, chat.id, chat.type, chat.title,
+    # Destination exists. on_bot_added has already:
+    #   * Created the row (settings={"inherit": True})
+    #   * Sent the T2-B prompt (for new) or "reactivated" ack (for existing)
+    # We only need to reset the reply keyboard so the picker button disappears.
+    await message.answer(
+        "🏠 Dashboard",
+        reply_markup=main_menu(is_admin=is_admin),
     )
-
-    # Reset the reply keyboard (removes the one-time picker keyboard)
-    # and either send the T2-B prompt (if on_bot_added hasn't already done
-    # so) or just confirm the picker selection.
-    if is_new:
-        prefs = await _load_prefs(session, user)
-        if prefs is not None:
-            await message.answer(
-                f"✅ <b>Destination connected</b>\n\n"
-                f"{_title(dest)}\n\n"
-                f"Your personal filters currently:\n\n"
-                f"{_format_personal_summary(prefs)}\n\n"
-                f"How should alerts work in this destination?",
-                reply_markup=_t2b_prompt_kb(dest.id),
-            )
-        await message.answer(
-            "🏠 Dashboard",
-            reply_markup=main_menu(is_admin=is_admin),
-        )
-    else:
-        # on_bot_added already created the destination and sent T2-B.
-        # Just reset the reply keyboard.
-        await message.answer(
-            "🏠 Dashboard",
-            reply_markup=main_menu(is_admin=is_admin),
-        )
 
 
 # ---------------------------------------------------------------- detail
@@ -567,11 +519,10 @@ async def switch_to_custom(call: CallbackQuery, session: AsyncSession, user: Use
 async def on_bot_added(event: ChatMemberUpdated, session: AsyncSession, bot: Bot) -> None:
     """Fires when the bot is added to / removed from a group or channel.
 
-    This handles both manual adds (user opens chat, searches for the bot,
-    adds it) and picker adds (user selected the chat via chat_picker_keyboard).
-    The picker path also fires chat_shared separately; handle_chat_shared
-    just resets the reply keyboard in that case, since the destination is
-    created here first.
+    Handles both manual adds (user searches for bot, adds manually) and
+    picker adds (user selected via chat_picker_keyboard). In both cases the
+    destination is created here. handle_chat_shared just resets the reply
+    keyboard once this handler has created the row.
     """
     new_status = event.new_chat_member.status
     chat = event.chat
