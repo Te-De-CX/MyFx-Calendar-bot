@@ -244,17 +244,25 @@ async def back_to_list(call: CallbackQuery, user: User) -> None:
 # ---------------------------------------------------------------- add flow
 @router.callback_query(F.data == "dst:add")
 async def add_destination(call: CallbackQuery, bot: Bot) -> None:
-    """Show the deep-link add menu.
+    """Show the deep-link add menu with usage instructions.
 
     Channel and group links open Telegram's native chat picker and prompt
-    the user to add the bot with admin rights. This works on every client.
+    the user to add the bot with admin rights. The instructional text
+    below tells the user exactly what approval prompts to expect and
+    accept — otherwise users often dismiss the second prompt thinking
+    it's optional, and the bot ends up with no posting permission.
     """
     await call.answer()
     me = await bot.get_me()
     try:
         await call.message.edit_text(
             "➕ <b>ADD DESTINATION</b>\n\n"
-            "Choose where to send alerts:",
+            "Choose where to send alerts:\n\n"
+            "📢 <b>Channel</b> — after selecting, approve <b>both</b>:\n"
+            "  • Adding <b>MyFx Calendar</b> to the channel\n"
+            "  • Granting <b>Post Messages</b> permission\n\n"
+            "👥 <b>Group</b> — after selecting, approve adding "
+            "<b>MyFx Calendar</b>.",
             reply_markup=add_destination_deeplink_menu(me.username),
         )
     except TelegramBadRequest as exc:
