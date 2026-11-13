@@ -53,14 +53,12 @@ def chat_picker_keyboard(chat_type: str) -> ReplyKeyboardMarkup:
       → picker filtered to groups/supergroups the user created.
       → no admin rights requested (regular members can post by default).
       → Telegram prompts user: "Add bot to this group".
-
-    The picker shows only chats created by the current user, which guarantees
-    they have permission to add bots and (for channels) promote to admin.
     """
     is_channel = chat_type == "channel"
 
-    # For channels the bot needs can_post_messages to send anything at all.
-    # For groups no admin rights are required — any member can post by default.
+    # aiogram 3.15.0's ChatAdministratorRights has no defaults for the three
+    # story-related fields added in Bot API 7.x. All 15 fields must be
+    # specified explicitly or the constructor raises ValidationError.
     bot_rights = (
         ChatAdministratorRights(
             is_anonymous=False,
@@ -75,6 +73,9 @@ def chat_picker_keyboard(chat_type: str) -> ReplyKeyboardMarkup:
             can_edit_messages=False,
             can_pin_messages=False,
             can_manage_topics=False,
+            can_post_stories=False,      # NEW — Bot API 7.x, no aiogram default
+            can_edit_stories=False,      # NEW — Bot API 7.x, no aiogram default
+            can_delete_stories=False,    # NEW — Bot API 7.x, no aiogram default
         )
         if is_channel
         else None
