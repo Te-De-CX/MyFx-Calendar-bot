@@ -58,9 +58,22 @@ SPECS_BY_KEY = {
 DEST_SPEC_PREFIX = "dpms"
 
 
-def _spec_for_dest(base_spec: MultiSelectSpec, dest_id: int) -> MultiSelectSpec:
-    """Return a copy of base_spec with cb_prefix='dpms' and cb_extra='<dest_id>:'."""
-    return replace(base_spec, cb_prefix=DEST_SPEC_PREFIX, cb_extra=f"{dest_id}:")
+def _spec_for_dest(
+    base_spec: MultiSelectSpec, dest_id: int, spec_key: str
+) -> MultiSelectSpec:
+    """Return a copy of base_spec with a canonical lowercase key.
+
+    The `spec_key` argument overrides base_spec.key to guarantee callback_data
+    uses the lowercase canonical name (imp/cur/ins/tim/ses), even if the
+    imported spec was defined with different casing. This makes the
+    destination picker robust to casing drift in onboarding.py.
+    """
+    return replace(
+        base_spec,
+        key=spec_key,
+        cb_prefix=DEST_SPEC_PREFIX,
+        cb_extra=f"{dest_id}:",
+    )
 
 
 def _selected_for_dest(dest: Destination, spec_key: str) -> set[str]:
@@ -183,7 +196,7 @@ async def open_category(call: CallbackQuery, session: AsyncSession, user: User) 
         await call.answer("Unknown category", show_alert=True)
         return
 
-    spec = _spec_for_dest(base_spec, dest_id)
+    spec = _spec_for_dest(base_spec, dest_id, spec_key)
     selected = _selected_for_dest(dest, spec_key)
 
     await call.answer()
@@ -200,7 +213,6 @@ async def open_category(call: CallbackQuery, session: AsyncSession, user: User) 
 # ---------------------------------------------------------------- toggles
 @router.callback_query(F.data.startswith(f"{DEST_SPEC_PREFIX}:"))
 async def handle_toggle(call: CallbackQuery, session: AsyncSession, user: User) -> None:
-    # Format: dpms:<spec_key>:<dest_id>:<value>
     parts = call.data.split(":")
     if len(parts) < 4:
         await call.answer("Malformed callback", show_alert=True)
@@ -219,7 +231,7 @@ async def handle_toggle(call: CallbackQuery, session: AsyncSession, user: User) 
         await call.answer("Unknown category", show_alert=True)
         return
 
-    spec = _spec_for_dest(base_spec, dest_id)
+    spec = _spec_for_dest(base_spec, dest_id, spec_key)
 
     if value == "__done__":
         await call.answer()

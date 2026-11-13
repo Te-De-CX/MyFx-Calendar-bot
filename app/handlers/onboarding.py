@@ -46,7 +46,7 @@ INSTRUMENT_SPEC = MultiSelectSpec(
 )
 
 TIMING_SPEC = MultiSelectSpec(
-    key="Tim",
+    key="tim",
     title="⏰ Alert Timing",
     subtitle="When should we alert you? Pick as many as you like.",
     columns=1,
@@ -171,7 +171,7 @@ def _apply_toggle(prefs, field: str, value: str) -> None:
         setattr(prefs, attr, not getattr(prefs, attr))
         return
 
-    if field == "Tim":
+    if field == "tim":
         attr = TIMING_ATTR[value]
         setattr(prefs, attr, not getattr(prefs, attr))
         return
@@ -205,7 +205,7 @@ def _apply_toggle(prefs, field: str, value: str) -> None:
 def _selected(prefs, field: str) -> set[str]:
     if field == "imp":
         return {v for v, a in IMPACT_ATTR.items() if getattr(prefs, a)}
-    if field == "Tim":
+    if field == "tim":
         return {v for v, a in TIMING_ATTR.items() if getattr(prefs, a)}
     if field == "ses":
         return {v for v, a in SESSION_ATTR.items() if getattr(prefs, a)}
@@ -232,7 +232,6 @@ async def _show(call: CallbackQuery, session, user: User, spec: MultiSelectSpec)
 async def _advance(call: CallbackQuery, session, user: User, field: str) -> None:
     prefs = user.preferences
 
-    # ---- validation (runs for both onboarded and onboarding users) ----
     if field == "imp":
         if not any(getattr(prefs, a) for a in IMPACT_ATTR.values()):
             await call.answer("Pick at least one impact level.", show_alert=True)
@@ -244,13 +243,11 @@ async def _advance(call: CallbackQuery, session, user: User, field: str) -> None
         if field == "ins" and not prefs.instruments:
             await call.answer("Select at least one instrument.", show_alert=True)
             return
-    elif field == "Tim":
+    elif field == "tim":
         if not any(getattr(prefs, a) for a in TIMING_ATTR.values()):
             await call.answer("Pick at least one alert timing.", show_alert=True)
             return
-    # No validation for "sum" — users may disable both summaries.
 
-    # ---- branch: onboarded users return to Preferences; onboarding users continue ----
     if user.is_onboarded:
         await _return_to_preferences(call, user)
         return
@@ -267,12 +264,12 @@ async def _advance(call: CallbackQuery, session, user: User, field: str) -> None
         return
 
     if field in ("cur", "ins"):
-        user.onboarding_step = "Tim"
+        user.onboarding_step = "tim"
         await session.commit()
         await _show(call, session, user, TIMING_SPEC)
         return
 
-    if field == "Tim":
+    if field == "tim":
         user.onboarding_step = "ses"
         await session.commit()
         await _show(call, session, user, SESSION_SPEC)
@@ -289,8 +286,6 @@ async def _advance(call: CallbackQuery, session, user: User, field: str) -> None
 
 
 async def _return_to_preferences(call: CallbackQuery, user: User) -> None:
-    """Show the Preferences menu — used when an already-onboarded user
-    finishes editing a section. Replaces the multi-select message in place."""
     from app.handlers.preferences import build_preferences_message
 
     try:
@@ -308,7 +303,6 @@ async def _return_to_preferences(call: CallbackQuery, user: User) -> None:
 
 
 async def _finish(call: CallbackQuery, session, user: User) -> None:
-    """End of onboarding — hand off to the channel gate."""
     if user.is_onboarded:
         return
 
