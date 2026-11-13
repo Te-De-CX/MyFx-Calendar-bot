@@ -250,7 +250,7 @@ async def add_destination(call: CallbackQuery, bot: Bot) -> None:
     the user to add the bot with admin rights. This works on every client.
     """
     await call.answer()
-    me = bot.me or await bot.get_me()
+    me = await bot.get_me()
     try:
         await call.message.edit_text(
             "➕ <b>ADD DESTINATION</b>\n\n"
@@ -409,13 +409,7 @@ async def switch_to_custom(call: CallbackQuery, session: AsyncSession, user: Use
 # ---------------------------------------------------------------- auto-detection
 @router.my_chat_member()
 async def on_bot_added(event: ChatMemberUpdated, session: AsyncSession, bot: Bot) -> None:
-    """Fires when the bot is added to / removed from a group or channel.
-
-    For deep-link adds, this is the only event — Telegram sends one
-    my_chat_member update with the final status. For some client quirks
-    (or manual re-adds), it may fire twice (member → administrator).
-    The 60s suppression below handles the double-fire case silently.
-    """
+    """Fires when the bot is added to / removed from a group or channel."""
     new_status = event.new_chat_member.status
     chat = event.chat
 
@@ -450,8 +444,6 @@ async def on_bot_added(event: ChatMemberUpdated, session: AsyncSession, bot: Bot
     )
 
     if not is_new:
-        # Suppress duplicate reactivate messages from a member→administrator
-        # double-fire within 60s of creation.
         age_seconds = 999.0
         if dest.created_at is not None:
             try:
