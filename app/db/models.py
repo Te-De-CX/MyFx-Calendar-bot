@@ -67,13 +67,16 @@ class UserPreference(Base, TimestampMixin):
     alert_5m: Mapped[bool] = mapped_column(Boolean, default=False)
     alert_release: Mapped[bool] = mapped_column(Boolean, default=True)
 
+    # Result notifications — the follow-up "actual value" message that fires
+    # after a release. Some users find this noisy and disable it per-user
+    # or per-destination. Default TRUE (opt-out, not opt-in).
+    alert_result: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
     session_sydney: Mapped[bool] = mapped_column(Boolean, default=False)
     session_tokyo: Mapped[bool] = mapped_column(Boolean, default=False)
     session_london: Mapped[bool] = mapped_column(Boolean, default=True)
     session_new_york: Mapped[bool] = mapped_column(Boolean, default=True)
 
-    # Daily/weekly summary toggles. Both default TRUE for new and existing
-    # users. Users can disable either via Preferences or onboarding.
     daily_summary: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     weekly_summary: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
@@ -176,12 +179,6 @@ class Notification(Base, TimestampMixin):
 
 
 class SyncState(Base, TimestampMixin):
-    """Small key/value table for cross-restart sync state.
-
-    Used exclusively for the FinanceCalendar /changes cursor. Intentionally
-    separate from any application data so it can be reset without side
-    effects. Add new keys here rather than growing JSONB blobs elsewhere.
-    """
     __tablename__ = "sync_state"
 
     key: Mapped[str] = mapped_column(String(64), primary_key=True)

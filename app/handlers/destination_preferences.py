@@ -1,21 +1,4 @@
-"""Per-destination filter editor.
-
-Owns the `dpm:` (menu navigation) and `dpms:` (multi-select toggles)
-callback namespaces. Lets users configure custom filters for a specific
-group or channel destination, independent of their personal prefs.
-
-Data model — destination.settings JSONB:
-  {"inherit": True}                               → use personal prefs (live)
-  {"inherit": False,
-   "impacts": [...], "currencies": [...],
-   "instruments": [...], "timings": [...],
-   "sessions": [...],
-   "filter_type": "currency"|"instrument"}        → custom, frozen
-
-The `render_custom_menu` function is imported by destinations.py to show
-the T3-A menu after a switch-to-custom transition. Nothing in this module
-imports from destinations.py — the dependency is one-directional.
-"""
+"""Per-destination filter editor. See module docstring in original for context."""
 
 import logging
 from dataclasses import replace
@@ -61,13 +44,6 @@ DEST_SPEC_PREFIX = "dpms"
 def _spec_for_dest(
     base_spec: MultiSelectSpec, dest_id: int, spec_key: str
 ) -> MultiSelectSpec:
-    """Return a copy of base_spec with a canonical lowercase key.
-
-    The `spec_key` argument overrides base_spec.key to guarantee callback_data
-    uses the lowercase canonical name (imp/cur/ins/tim/ses), even if the
-    imported spec was defined with different casing. This makes the
-    destination picker robust to casing drift in onboarding.py.
-    """
     return replace(
         base_spec,
         key=spec_key,
@@ -96,10 +72,18 @@ async def _load_prefs(session: AsyncSession, user: User) -> UserPreference | Non
     ).scalar_one_or_none()
 
 
+def _dest_result_enabled(dest: Destination, prefs: UserPreference) -> bool:
+    """Result setting for a destination — custom override or prefs fallback."""
+    settings = dest.settings or {}
+    val = settings.get("result")
+    if val is None:
+        return bool(prefs.alert_result)
+    return bool(val)
+
+
 def render_custom_menu(
     dest: Destination, prefs: UserPreference
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Render the T3-A menu showing the destination's current custom filters."""
     settings = dest.settings or {}
 
     impacts = ", ".join(
@@ -121,6 +105,7 @@ def render_custom_menu(
 
     timings = ", ".join(settings.get("timings") or []) or "—"
     sessions = ", ".join(settings.get("sessions") or []) or "—"
+    result_state = "Enabled" if _dest_result_enabled(dest, prefs) else "Disabled"
 
     title = dest.chat_title or dest.destination_type.title()
 
@@ -130,6 +115,7 @@ def render_custom_menu(
         f"💱 <b>Following</b> · {following}\n"
         f"⏰ <b>Timings</b> · {timings}\n"
         f"🕐 <b>Sessions</b> · {sessions}\n"
+        f"📢 <b>Results</b> · {result_state}\n"
         f"📊 <b>Filter Mode</b> · {mode_label}\n\n"
         f"<i>These filters apply only to this destination.</i>"
     )
@@ -145,6 +131,9 @@ def render_custom_menu(
         ],
         [
             InlineKeyboardButton(text="🕐 Sessions", callback_data=f"dpm:open:ses:{dest.id}"),
+            InlineKeyboardButton(text="📢 Results", callback_data=f"dpm:result:{dest.id}"),
+        ],
+        [
             InlineKeyboardButton(text="🔀 Mode", callback_data=f"dpm:mode:{dest.id}"),
         ],
         [
@@ -154,7 +143,6 @@ def render_custom_menu(
     return text, kb
 
 
-# ---------------------------------------------------------------- menu
 @router.callback_query(F.data.startswith("dpm:menu:"))
 async def open_menu(call: CallbackQuery, session: AsyncSession, user: User) -> None:
     dest_id = int(call.data.split(":")[2])
@@ -176,7 +164,6 @@ async def open_menu(call: CallbackQuery, session: AsyncSession, user: User) -> N
             raise
 
 
-# ---------------------------------------------------------------- category pickers
 @router.callback_query(F.data.startswith("dpm:open:"))
 async def open_category(call: CallbackQuery, session: AsyncSession, user: User) -> None:
     parts = call.data.split(":")
@@ -210,7 +197,6 @@ async def open_category(call: CallbackQuery, session: AsyncSession, user: User) 
             raise
 
 
-# ---------------------------------------------------------------- toggles
 @router.callback_query(F.data.startswith(f"{DEST_SPEC_PREFIX}:"))
 async def handle_toggle(call: CallbackQuery, session: AsyncSession, user: User) -> None:
     parts = call.data.split(":")
@@ -271,12 +257,40 @@ async def handle_toggle(call: CallbackQuery, session: AsyncSession, user: User) 
             reply_markup=render_multiselect(spec, current),
         )
     except TelegramBadRequest as exc:
-        if "message is not modified" in str(exc).lower():
+        if "message is not modified" not in str(exc).lower():
             return
         raise
 
 
-# ---------------------------------------------------------------- filter mode toggle
+@router.callback_query(F.data.startswith("dpm:result:"))
+async def toggle_result(call: CallbackQuery, session: AsyncSession, user: User) -> None:
+    dest_id = int(call.data.split(":")[2])
+    dest = await _owned_dest(session, user, dest_id)
+    if dest is None:
+        await call.answer("Destination not found", show_alert=True)
+        return
+    prefs = await _load_prefs(session, user)
+    if prefs is None:
+        await call.answer("Preferences not found", show_alert=True)
+        return
+
+    current = _dest_result_enabled(dest, prefs)
+    new_val = not current
+
+    settings = dict(dest.settings or {})
+    settings["result"] = new_val
+    dest.settings = settings
+    await session.commit()
+
+    await call.answer(f"Result notifications {'enabled' if new_val else 'disabled'}")
+    text, markup = render_custom_menu(dest, prefs)
+    try:
+        await call.message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
 @router.callback_query(F.data.startswith("dpm:mode:"))
 async def toggle_mode(call: CallbackQuery, session: AsyncSession, user: User) -> None:
     dest_id = int(call.data.split(":")[2])

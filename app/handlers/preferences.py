@@ -20,17 +20,12 @@ PREF_MENU = InlineKeyboardMarkup(inline_keyboard=[
     [InlineKeyboardButton(text="📈 Instruments", callback_data="pref:open:ins")],
     [InlineKeyboardButton(text="⏰ Alert Timing", callback_data="pref:open:tim")],
     [InlineKeyboardButton(text="📬 Summaries", callback_data="pref:open:sum")],
+    [InlineKeyboardButton(text="📢 Result Notifications", callback_data="pref:result")],
     [InlineKeyboardButton(text="🔀 Filter Mode", callback_data="pref:mode")],
 ])
 
 
 def build_preferences_message(user: User) -> tuple[str, InlineKeyboardMarkup]:
-    """Render the Preferences summary block + menu.
-
-    Shared by preferences_home (initial view) and onboarding._advance (when
-    an already-onboarded user finishes editing a section via 📊 Preferences
-    and should be returned to the menu, not the onboarding flow).
-    """
     prefs = user.preferences
 
     impacts = ", ".join(
@@ -53,6 +48,7 @@ def build_preferences_message(user: User) -> tuple[str, InlineKeyboardMarkup]:
     summaries = ", ".join(
         {"daily": "Daily", "weekly": "Weekly"}[s] for s in prefs.enabled_summaries
     ) or "—"
+    result_state = "Enabled" if prefs.alert_result else "Disabled"
 
     text = (
         "📊 <b>MY PREFERENCES</b>\n\n"
@@ -64,6 +60,7 @@ def build_preferences_message(user: User) -> tuple[str, InlineKeyboardMarkup]:
         f"⏰ <b>Alert timings</b>\n   {timings}\n\n"
         f"🕐 <b>Sessions</b>\n   {sessions}\n\n"
         f"📬 <b>Summaries</b>\n   {summaries}\n\n"
+        f"📢 <b>Result notifications</b>  ·  {result_state}\n\n"
         f"🌍 <b>Timezone</b>  ·  {user.timezone}\n\n"
         f"{DIVIDER}\n\n"
         "<i>Tap any option below to edit.</i>"
@@ -88,6 +85,26 @@ async def open_section(call: CallbackQuery, user: User) -> None:
             render_multiselect_text(spec, selected),
             reply_markup=render_multiselect(spec, selected),
         )
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
+@router.callback_query(F.data == "pref:result")
+async def toggle_result_notifications(
+    call: CallbackQuery, session: AsyncSession, user: User
+) -> None:
+    """Toggle result notifications (the follow-up actual-value message)."""
+    prefs = user.preferences
+    prefs.alert_result = not prefs.alert_result
+    await session.commit()
+
+    state = "enabled" if prefs.alert_result else "disabled"
+    await call.answer(f"Result notifications {state}")
+
+    text, markup = build_preferences_message(user)
+    try:
+        await call.message.edit_text(text, reply_markup=markup)
     except TelegramBadRequest as exc:
         if "message is not modified" not in str(exc).lower():
             raise

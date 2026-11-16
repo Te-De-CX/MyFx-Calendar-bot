@@ -77,7 +77,13 @@ async def _create_or_reactivate(
     chat_type: str,
     chat_title: str | None,
 ) -> tuple[Destination, bool]:
-    """Create or reactivate a destination. Returns (dest, is_new)."""
+    """Create or reactivate a destination. Returns (dest, is_new).
+
+    Every add and re-add seeds settings["activated_at"] so the scheduler
+    knows to skip result notifications for events that released before
+    this destination existed. Prevents the "flood of old results" bug
+    when the bot joins a new chat.
+    """
     existing = (
         await session.execute(
             select(Destination).where(Destination.telegram_chat_id == chat_id)
@@ -92,7 +98,10 @@ async def _create_or_reactivate(
             chat_type=chat_type,
             destination_type=CHAT_TYPE_MAP.get(chat_type, "group"),
             chat_title=chat_title,
-            settings={"inherit": True},
+            settings={
+                "inherit": True,
+                "activated_at": utcnow().isoformat(),
+            },
         )
         session.add(dest)
     else:
@@ -100,6 +109,9 @@ async def _create_or_reactivate(
         dest.owner_id = owner.id
         dest.is_active = True
         dest.chat_title = chat_title
+        settings = dict(dest.settings or {})
+        settings["activated_at"] = utcnow().isoformat()
+        dest.settings = settings
     await session.commit()
     await session.refresh(dest)
     return dest, is_new
@@ -121,7 +133,6 @@ def _t2b_prompt_kb(dest_id: int) -> InlineKeyboardMarkup:
 def _render_detail(
     dest: Destination, prefs: UserPreference
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Render the T4-B destination detail view (state-aware)."""
     settings = dest.settings or {}
     is_personal = dest.destination_type == "personal"
     is_inherit = is_personal or settings.get("inherit", True)
@@ -141,6 +152,7 @@ def _render_detail(
                 following = ", ".join(prefs.currencies or []) or "—"
         timings = ", ".join(prefs.enabled_timings) or "—"
         sessions = ", ".join(prefs.enabled_sessions) or "—"
+        result_state = "Enabled" if prefs.alert_result else "Disabled"
         filter_label = "Inheriting from your personal preferences"
         filter_note = "<i>Updates automatically when you change preferences.</i>"
     else:
@@ -159,6 +171,9 @@ def _render_detail(
                 following = ", ".join(currencies) or "—"
         timings = ", ".join(settings.get("timings") or []) or "—"
         sessions = ", ".join(settings.get("sessions") or []) or "—"
+        result_val = settings.get("result")
+        effective_result = bool(result_val) if result_val is not None else bool(prefs.alert_result)
+        result_state = "Enabled" if effective_result else "Disabled"
         filter_label = "Custom filters"
         filter_note = "<i>These apply only to this destination.</i>"
 
@@ -180,6 +195,7 @@ def _render_detail(
         f"💱 <b>Following</b> · {following}",
         f"⏰ <b>Timings</b> · {timings}",
         f"🕐 <b>Sessions</b> · {sessions}",
+        f"📢 <b>Results</b> · {result_state}",
     ]
 
     text = "\n".join(lines)
@@ -244,14 +260,6 @@ async def back_to_list(call: CallbackQuery, user: User) -> None:
 # ---------------------------------------------------------------- add flow
 @router.callback_query(F.data == "dst:add")
 async def add_destination(call: CallbackQuery, bot: Bot) -> None:
-    """Show the deep-link add menu with usage instructions.
-
-    Channel and group links open Telegram's native chat picker and prompt
-    the user to add the bot with admin rights. The instructional text
-    below tells the user exactly what approval prompts to expect and
-    accept — otherwise users often dismiss the second prompt thinking
-    it's optional, and the bot ends up with no posting permission.
-    """
     await call.answer()
     me = await bot.get_me()
     try:
@@ -262,7 +270,8 @@ async def add_destination(call: CallbackQuery, bot: Bot) -> None:
             "  • Adding <b>MyFx Calendar</b> to the channel\n"
             "  • Granting <b>Post Messages</b> permission\n\n"
             "👥 <b>Group</b> — after selecting, approve adding "
-            "<b>MyFx Calendar</b>.",
+            "<b>MyFx Calendar</b>.\n\n"
+            "<i>Note: you must be an admin of the group to add me.</i>",
             reply_markup=add_destination_deeplink_menu(me.username),
         )
     except TelegramBadRequest as exc:
@@ -399,6 +408,8 @@ async def switch_to_custom(call: CallbackQuery, session: AsyncSession, user: Use
         settings["sessions"] = list(prefs.enabled_sessions)
     if not settings.get("filter_type"):
         settings["filter_type"] = prefs.filter_type
+    if "result" not in settings:
+        settings["result"] = bool(prefs.alert_result)
     settings["inherit"] = False
     dest.settings = settings
     await session.commit()
@@ -417,7 +428,17 @@ async def switch_to_custom(call: CallbackQuery, session: AsyncSession, user: Use
 # ---------------------------------------------------------------- auto-detection
 @router.my_chat_member()
 async def on_bot_added(event: ChatMemberUpdated, session: AsyncSession, bot: Bot) -> None:
-    """Fires when the bot is added to / removed from a group or channel."""
+    """Fires when the bot is added to / removed from a group or channel.
+
+    Groups: verify the adder is an admin. Non-admins cannot add the bot
+    (some groups allow members to add bots; we refuse that case).
+    Fail-open on get_chat_member errors — better to allow a legit add
+    than to break it on a transient API hiccup.
+
+    Channels: no admin check needed — Telegram already requires admin
+    rights to add a bot to a channel. If the add succeeded, an admin
+    did it.
+    """
     new_status = event.new_chat_member.status
     chat = event.chat
 
@@ -437,12 +458,58 @@ async def on_bot_added(event: ChatMemberUpdated, session: AsyncSession, bot: Bot
     if chat.type not in CHAT_TYPE_MAP:
         return
 
-    owner_id = event.from_user.id if event.from_user else None
-    if owner_id is None:
+    adder_id = event.from_user.id if event.from_user else None
+    if adder_id is None:
         return
 
+    # ---- Admin check (groups only) ----
+    if chat.type in {"group", "supergroup"}:
+        adder_is_admin = True  # default allow (fail-open)
+        try:
+            adder_member = await bot.get_chat_member(chat.id, adder_id)
+            adder_is_admin = adder_member.status in {"administrator", "creator"}
+        except TelegramBadRequest as exc:
+            log.warning(
+                "could not verify adder admin for chat %s: %s — FAILING OPEN",
+                chat.id, exc,
+            )
+            # Fail-open: keep adder_is_admin=True
+
+        if not adder_is_admin:
+            log.info(
+                "non-admin add attempt: chat=%s title=%r adder=%s",
+                chat.id, chat.title, adder_id,
+            )
+            # DM the adder — but only if they exist in our DB
+            owner_candidate = (
+                await session.execute(
+                    select(User).where(User.telegram_id == adder_id)
+                )
+            ).scalar_one_or_none()
+            if owner_candidate is not None:
+                try:
+                    await bot.send_message(
+                        owner_candidate.telegram_id,
+                        "⚠️ <b>Admin rights required</b>\n\n"
+                        f"You must be an administrator of "
+                        f"<b>{chat.title or 'this group'}</b> to add me.\n\n"
+                        "Please ask a group admin to add me, or use the "
+                        "📢 <b>Channel</b> option instead.",
+                    )
+                except Exception:
+                    log.warning(
+                        "could not DM non-admin adder %s", owner_candidate.telegram_id,
+                    )
+            # Leave the group — no destination created
+            try:
+                await bot.leave_chat(chat.id)
+            except Exception:
+                log.warning("could not leave chat %s after non-admin add", chat.id)
+            return
+
+    # ---- Admin verified (or channel) — proceed ----
     owner = (
-        await session.execute(select(User).where(User.telegram_id == owner_id))
+        await session.execute(select(User).where(User.telegram_id == adder_id))
     ).scalar_one_or_none()
     if owner is None:
         return

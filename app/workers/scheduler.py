@@ -44,6 +44,25 @@ BATCHABLE_NOTIFICATION_TYPES = {"1h", "30m", "15m", "5m"}
 SUMMARY_NOTIFICATION_TYPES = {"daily_summary", "weekly_summary"}
 
 
+def _parse_activated(dest: Destination) -> datetime | None:
+    """Return the destination's activated_at timestamp, if present and valid.
+
+    Used to suppress result notifications for events that released before
+    the destination was connected — prevents a flood of "result" messages
+    when the bot is freshly added to a group/channel.
+    """
+    raw = (dest.settings or {}).get("activated_at")
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except (ValueError, TypeError):
+        return None
+
+
 class NotificationScheduler:
     def __init__(self, bot: Bot) -> None:
         self.bot = bot
@@ -149,8 +168,18 @@ class NotificationScheduler:
 
             if "release" not in config.timings:
                 continue
+            if not config.alert_result:
+                # User disabled result notifications for this destination.
+                continue
+
+            activated_at = _parse_activated(destination)
+
             for event in released_with_actual:
                 if not matching.event_matches(event, config):
+                    continue
+                # Skip events that released before this destination existed
+                # or was (re)activated. Prevents backfill of old results.
+                if activated_at is not None and event.event_time < activated_at:
                     continue
                 rows.append({
                     "dedup_key": f"evt:{event.id}:{destination.id}:result",
@@ -320,24 +349,12 @@ class NotificationScheduler:
 
     @staticmethod
     def _is_weekend_session_open(opens_at_utc: datetime) -> bool:
-        """Return True if this session open should be suppressed.
-
-        Forex market closes Friday 22:00 UTC and reopens Sunday 22:00 UTC
-        (which is Monday morning Sydney time and is the market open). Sessions
-        that fall inside the closed window are suppressed.
-
-        - Saturday: any hour → suppressed
-        - Sunday: hour < 22 → suppressed (before market open)
-        - Sunday: hour >= 22 → ALLOWED (this is Sydney's market-open session)
-        - Friday: hour >= 22 → suppressed (market just closed)
-        - Mon–Thu and Friday before 22:00 → allowed
-        """
-        wd = opens_at_utc.weekday()  # Mon=0, Sun=6
-        if wd == 5:  # Saturday
+        wd = opens_at_utc.weekday()
+        if wd == 5:
             return True
-        if wd == 6:  # Sunday
+        if wd == 6:
             return opens_at_utc.hour < 22
-        if wd == 4:  # Friday
+        if wd == 4:
             return opens_at_utc.hour >= 22
         return False
 
@@ -531,8 +548,6 @@ class NotificationScheduler:
             await session.commit()
             return
 
-        # If the user onboarded between teaser materialization and dispatch,
-        # skip the teaser — they no longer need the gate CTA.
         if notification.notification_type == "daily_teaser" and owner.is_onboarded:
             notification.status = "skipped"
             notification.error = "user onboarded after teaser materialized"
@@ -549,6 +564,17 @@ class NotificationScheduler:
             notification.error = "weekly summary disabled after materialization"
             await session.commit()
             return
+
+        # Defensive: result notification already materialized but user disabled
+        # results between materialization and dispatch.
+        if notification.notification_type == "result":
+            tz_check = destination.settings.get("timezone", owner.timezone)
+            cfg_check = matching.resolve(destination, prefs, tz_check)
+            if not cfg_check.alert_result:
+                notification.status = "skipped"
+                notification.error = "result notifications disabled"
+                await session.commit()
+                return
 
         if notification.notification_type.startswith("session_"):
             age = (now - notification.scheduled_for).total_seconds()
@@ -597,19 +623,10 @@ class NotificationScheduler:
         notification.attempts += 1
         await session.commit()
 
-        # Gate teaser follow-up: only for un-onboarded users, only after a
-        # successful teaser send. Sends a second message with join/verify
-        # buttons so the user has a one-tap path to unlock.
         if notification.notification_type == "daily_teaser":
             await self._send_teaser_followup(destination.telegram_chat_id)
 
     async def _send_teaser_followup(self, chat_id: int) -> None:
-        """Send the 'join to unlock' follow-up after a daily teaser.
-
-        Uses the same gate keyboard as the onboarding gate screen — join
-        button (URL) + verify button (callback). Failure here is non-fatal:
-        the teaser was already delivered.
-        """
         from app.handlers.gate import gate_keyboard
 
         try:

@@ -19,6 +19,7 @@ class ResolvedConfig:
     timings: frozenset[str]
     sessions: frozenset[str]
     timezone: str
+    alert_result: bool
 
 
 def resolve(destination: Destination, prefs: UserPreference, tz: str) -> ResolvedConfig:
@@ -39,12 +40,17 @@ def resolve(destination: Destination, prefs: UserPreference, tz: str) -> Resolve
             timings=frozenset(prefs.enabled_timings),
             sessions=frozenset(prefs.enabled_sessions),
             timezone=tz,
+            alert_result=bool(prefs.alert_result),
         )
 
     impacts = set(settings.get("impacts") or [])
     timings = set(settings.get("timings") or [])
     sessions = set(settings.get("sessions") or [])
     filter_type = settings.get("filter_type", prefs.filter_type)
+
+    # alert_result: custom setting if present, else fall back to personal prefs.
+    result_setting = settings.get("result")
+    alert_result = bool(result_setting) if result_setting is not None else bool(prefs.alert_result)
 
     return ResolvedConfig(
         impacts=frozenset(impacts or {
@@ -57,6 +63,7 @@ def resolve(destination: Destination, prefs: UserPreference, tz: str) -> Resolve
         timings=frozenset(timings or prefs.enabled_timings),
         sessions=frozenset(sessions or prefs.enabled_sessions),
         timezone=settings.get("timezone", tz),
+        alert_result=alert_result,
     )
 
 
@@ -82,13 +89,6 @@ def event_matches(event: EconomicEvent, config: ResolvedConfig) -> bool:
 
 
 def relevant_instruments(event: EconomicEvent, config: ResolvedConfig) -> list[str]:
-    """Instruments to show in the 🎯 relevance line.
-
-    When the user filters by instrument, we show exactly what they follow.
-    When they filter by currency, we rank by INSTRUMENT_PRIORITY so gold
-    (XAUUSD) and the major FX pairs appear before tail instruments, then
-    cap at 6 to keep the alert readable on mobile.
-    """
     if config.filter_type == "instrument" and config.instruments:
         return sorted(
             inst for inst in config.instruments
