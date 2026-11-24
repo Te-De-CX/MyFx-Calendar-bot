@@ -67,9 +67,6 @@ class UserPreference(Base, TimestampMixin):
     alert_5m: Mapped[bool] = mapped_column(Boolean, default=False)
     alert_release: Mapped[bool] = mapped_column(Boolean, default=True)
 
-    # Result notifications — the follow-up "actual value" message that fires
-    # after a release. Some users find this noisy and disable it per-user
-    # or per-destination. Default TRUE (opt-out, not opt-in).
     alert_result: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
     session_sydney: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -144,6 +141,16 @@ class Destination(Base, TimestampMixin):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     settings: Mapped[dict] = mapped_column(JSONB, default=dict, server_default="{}")
 
+    subscription_tier: Mapped[str | None] = mapped_column(String(16), index=True)
+    trial_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    trial_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), index=True
+    )
+    paid_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), index=True
+    )
+    plan_id: Mapped[int | None] = mapped_column()
+
     owner: Mapped[User] = relationship(back_populates="destinations")
 
     __table_args__ = (
@@ -183,3 +190,81 @@ class SyncState(Base, TimestampMixin):
 
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     value: Mapped[dict] = mapped_column(JSONB, default=dict, server_default="{}")
+
+
+class SubscriptionPlan(Base, TimestampMixin):
+    __tablename__ = "subscription_plans"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    duration_days: Mapped[int] = mapped_column(nullable=False)
+    price_cents: Mapped[int] = mapped_column(nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="USD", nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    display_order: Mapped[int] = mapped_column(default=0, nullable=False)
+
+
+class Payment(Base, TimestampMixin):
+    __tablename__ = "payments"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    destination_id: Mapped[int] = mapped_column(
+        ForeignKey("destinations.id", ondelete="CASCADE"), index=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    plan_id: Mapped[int] = mapped_column(
+        ForeignKey("subscription_plans.id"), index=True
+    )
+
+    amount_cents: Mapped[int] = mapped_column(nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="USD", nullable=False)
+    payment_method: Mapped[str] = mapped_column(String(32), nullable=False)
+    external_tx_id: Mapped[str | None] = mapped_column(String(128))
+
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True, nullable=False)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    confirmed_by_admin_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL")
+    )
+    note: Mapped[str | None] = mapped_column(Text)
+
+
+class PlatformSettings(Base, TimestampMixin):
+    __tablename__ = "platform_settings"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+
+    free_ad_content: Mapped[str | None] = mapped_column(Text)
+    free_ad_url: Mapped[str | None] = mapped_column(String(512))
+    personal_ad_content: Mapped[str | None] = mapped_column(Text)
+    personal_ad_url: Mapped[str | None] = mapped_column(String(512))
+
+    ads_enabled_for_personal: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
+    ad_on_events: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    ad_on_sessions: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    ad_on_summaries: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+
+class BroadcastJob(Base, TimestampMixin):
+    __tablename__ = "broadcast_jobs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    target_segment: Mapped[str] = mapped_column(String(16), nullable=False)
+    message_text: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True, nullable=False)
+
+    total_recipients: Mapped[int] = mapped_column(default=0, nullable=False)
+    sent_count: Mapped[int] = mapped_column(default=0, nullable=False)
+    failed_count: Mapped[int] = mapped_column(default=0, nullable=False)
+    last_processed_user_id: Mapped[int | None] = mapped_column()
+
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_by: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL")
+    )
+    error: Mapped[str | None] = mapped_column(Text)

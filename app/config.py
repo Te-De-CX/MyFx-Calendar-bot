@@ -27,10 +27,6 @@ class Settings(BaseSettings):
     materialize_horizon_min: int = 65
 
     # -------------------------------------------------------- summaries
-    # Both summaries fire at these local hours per user. Weekly fires on
-    # weekly_summary_day (0=Monday, 6=Sunday). summary_send_window_hours
-    # is a catch-up window: if the bot was down at the target hour, the
-    # summary still fires within N hours of the target.
     daily_summary_hour: int = 7
     weekly_summary_hour: int = 7
     weekly_summary_day: int = 0
@@ -51,6 +47,31 @@ class Settings(BaseSettings):
 
     teaser_send_hour: int = 8
     teaser_max_days: int = 7
+
+    # -------------------------------------------------------- monetization
+    # Trial: auto-started when a new group/channel destination is added.
+    # If trial_used_at is already set on the destination, no trial is offered.
+    trial_enabled: bool = True
+    trial_days: int = 14
+
+    # Grace period after paid subscription expires before the destination
+    # auto-downgrades to free+ad. Keeps paid users from having an abrupt
+    # day-zero cutoff.
+    paid_grace_hours: int = 24
+
+    # Master switch for the ad system. When False, no ads render anywhere.
+    # Individual ad content + per-destination-type toggles live in the
+    # platform_settings DB row (editable from admin panel).
+    ads_enabled: bool = True
+    # Default for the "personal chat ads" toggle. Admin can override per
+    # platform via admin panel; this only seeds the initial state.
+    ads_enabled_for_personal_default: bool = False
+
+    # Manual payment (pre-gateway). Leave blank until you have real
+    # addresses; Phase 3 UI shows these to users at payment time.
+    manual_payment_wallet_usdt: str = ""
+    manual_payment_wallet_btc: str = ""
+    manual_payment_contact: str = ""
 
     # -------------------------------------------------------- bot
     default_timezone: str = "UTC"
