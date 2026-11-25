@@ -7,10 +7,7 @@ from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
+    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message,
 )
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,8 +15,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.constants import BTN, DIVIDER
 from app.db.models import (
-    Destination, EconomicEvent, Notification, Payment, SubscriptionPlan, User,
+    Destination, EconomicEvent, Notification, Payment,
+    PlatformSettings, SubscriptionPlan, User,
 )
+from app.db.repo import get_platform_settings, update_platform_settings
 from app.utils.timezones import utcnow
 
 log = logging.getLogger(__name__)
@@ -28,100 +27,28 @@ settings = get_settings()
 
 
 class PlanForm(StatesGroup):
-    """FSM states for plan CRUD."""
     add_name = State()
     add_duration = State()
     add_price = State()
     edit_value = State()
 
 
-# ---------------------------------------------------------------- keyboards
+class AdForm(StatesGroup):
+    free_content = State()
+    free_url = State()
+    personal_content = State()
+    personal_url = State()
+
+
+# ---------------------------------------------------------------- admin menu
 def _admin_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💳 Manage Plans", callback_data="admin:plans")],
-    ])
-
-
-def _plans_list_kb(plans: list[SubscriptionPlan]) -> InlineKeyboardMarkup:
-    rows: list[list[InlineKeyboardButton]] = []
-    for plan in plans:
-        status = "🟢" if plan.is_active else "⚪️"
-        price = plan.price_cents / 100
-        rows.append([InlineKeyboardButton(
-            text=f"{status} {plan.name}  ·  ${price:.2f}  ·  {plan.duration_days}d",
-            callback_data=f"admin:plans:view:{plan.id}",
-        )])
-    rows.append([
-        InlineKeyboardButton(text="➕ Add Plan", callback_data="admin:plans:add"),
-    ])
-    rows.append([
-        InlineKeyboardButton(text="⬅️ Back to Dashboard", callback_data="admin:menu"),
-    ])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def _plan_detail_kb(plan: SubscriptionPlan) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="✏️ Name",
-                callback_data=f"admin:plans:edit:{plan.id}:name",
-            ),
-            InlineKeyboardButton(
-                text="⏱ Duration",
-                callback_data=f"admin:plans:edit:{plan.id}:duration",
-            ),
-            InlineKeyboardButton(
-                text="💰 Price",
-                callback_data=f"admin:plans:edit:{plan.id}:price",
-            ),
-        ],
-        [
-            InlineKeyboardButton(
-                text="⚪️ Disable" if plan.is_active else "🟢 Enable",
-                callback_data=f"admin:plans:toggle:{plan.id}",
-            ),
-        ],
-        [
-            InlineKeyboardButton(
-                text="🗑 Delete",
-                callback_data=f"admin:plans:delete:{plan.id}",
-            ),
-        ],
-        [
-            InlineKeyboardButton(text="⬅️ Back to plans", callback_data="admin:plans"),
-        ],
-    ])
-
-
-def _plan_confirm_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Create plan", callback_data="admin:plans:add_confirm")],
-        [InlineKeyboardButton(text="❌ Cancel", callback_data="admin:plans")],
-    ])
-
-
-def _plan_delete_confirm_kb(plan_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text="✅ Yes, delete permanently",
-            callback_data=f"admin:plans:delete_yes:{plan_id}",
-        )],
-        [InlineKeyboardButton(
-            text="❌ Cancel",
-            callback_data=f"admin:plans:view:{plan_id}",
-        )],
-    ])
-
-
-def _cancel_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="❌ Cancel", callback_data="admin:plans")],
+        [InlineKeyboardButton(text="📝 Ad Content", callback_data="admin:ads")],
     ])
 
 
 async def _require_admin(call: CallbackQuery, is_admin: bool) -> bool:
-    """Guard helper for every admin callback handler."""
     if not is_admin:
         await call.answer("Not authorised.", show_alert=True)
         return False
@@ -145,21 +72,15 @@ async def admin_dashboard(message: Message, session: AsyncSession, is_admin: boo
 
     total_users = (await session.execute(select(func.count(User.id)))).scalar_one()
     active_users = (
-        await session.execute(
-            select(func.count(User.id)).where(User.is_blocked.is_(False))
-        )
+        await session.execute(select(func.count(User.id)).where(User.is_blocked.is_(False)))
     ).scalar_one()
     onboarded_users = (
-        await session.execute(
-            select(func.count(User.id)).where(User.onboarded_at.is_not(None))
-        )
+        await session.execute(select(func.count(User.id)).where(User.onboarded_at.is_not(None)))
     ).scalar_one()
 
     total_dest = (await session.execute(select(func.count(Destination.id)))).scalar_one()
     active_dest = (
-        await session.execute(
-            select(func.count(Destination.id)).where(Destination.is_active.is_(True))
-        )
+        await session.execute(select(func.count(Destination.id)).where(Destination.is_active.is_(True)))
     ).scalar_one()
     channels = (
         await session.execute(
@@ -182,24 +103,20 @@ async def admin_dashboard(message: Message, session: AsyncSession, is_admin: boo
     upcoming_24h = (
         await session.execute(
             select(func.count(EconomicEvent.id)).where(
-                EconomicEvent.event_time >= now,
-                EconomicEvent.event_time <= day_ahead,
+                EconomicEvent.event_time >= now, EconomicEvent.event_time <= day_ahead,
             )
         )
     ).scalar_one()
     with_actual = (
         await session.execute(
-            select(func.count(EconomicEvent.id)).where(
-                EconomicEvent.actual.is_not(None)
-            )
+            select(func.count(EconomicEvent.id)).where(EconomicEvent.actual.is_not(None))
         )
     ).scalar_one()
 
     sent_today = (
         await session.execute(
             select(func.count(Notification.id)).where(
-                Notification.status == "sent",
-                Notification.sent_at >= day_start,
+                Notification.status == "sent", Notification.sent_at >= day_start,
             )
         )
     ).scalar_one()
@@ -245,28 +162,274 @@ async def admin_menu_callback(call: CallbackQuery, is_admin: bool) -> None:
     if not await _require_admin(call, is_admin):
         return
     await call.answer()
-    # Re-render the dashboard as an edit of the message the inline button was on.
-    # Fall back to fresh message if edit fails.
     try:
         await call.message.edit_text(
-            "🏠 <b>Admin Dashboard</b>\n\n"
-            "Tap <b>🛠 Admin</b> in the reply keyboard to refresh statistics.",
+            "🏠 <b>Admin Dashboard</b>\n\nTap 🛠 Admin in the reply keyboard to refresh.",
             reply_markup=_admin_menu_kb(),
         )
     except Exception:
-        await call.message.answer(
-            "🏠 <b>Admin Dashboard</b>",
-            reply_markup=_admin_menu_kb(),
-        )
+        await call.message.answer("🏠 <b>Admin Dashboard</b>", reply_markup=_admin_menu_kb())
 
 
-# ---------------------------------------------------------------- plan list
-@router.callback_query(F.data == "admin:plans")
-async def list_plans(
-    call: CallbackQuery, session: AsyncSession, is_admin: bool
+# ---------------------------------------------------------------- ad content
+def _ads_menu_kb(ps: PlatformSettings | None) -> InlineKeyboardMarkup:
+    if ps is None:
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Back", callback_data="admin:menu")],
+        ])
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✏️ Free+ad Content", callback_data="admin:ads:edit:free_content")],
+        [InlineKeyboardButton(text="✏️ Free+ad URL", callback_data="admin:ads:edit:free_url")],
+        [InlineKeyboardButton(text="✏️ Personal Content", callback_data="admin:ads:edit:personal_content")],
+        [InlineKeyboardButton(text="✏️ Personal URL", callback_data="admin:ads:edit:personal_url")],
+        [InlineKeyboardButton(
+            text=f"{'🟢' if ps.ads_enabled_for_personal else '⚪️'} Personal Chat Ads",
+            callback_data="admin:ads:toggle:ads_enabled_for_personal",
+        )],
+        [InlineKeyboardButton(
+            text=f"{'🟢' if ps.ad_on_events else '⚪️'} Ads on Events",
+            callback_data="admin:ads:toggle:ad_on_events",
+        )],
+        [InlineKeyboardButton(
+            text=f"{'🟢' if ps.ad_on_sessions else '⚪️'} Ads on Sessions",
+            callback_data="admin:ads:toggle:ad_on_sessions",
+        )],
+        [InlineKeyboardButton(
+            text=f"{'🟢' if getattr(ps, 'ad_on_summaries', False) else '⚪️'} Ads on Summaries",
+            callback_data="admin:ads:toggle:ad_on_summaries",
+        )],
+        [InlineKeyboardButton(text="⬅️ Back", callback_data="admin:menu")],
+    ])
+
+
+def _ads_menu_text(ps: PlatformSettings | None) -> str:
+    if ps is None:
+        return "📝 <b>AD CONTENT</b>\n\n<i>Platform settings row missing (id=1).</I>"
+
+    def trunc(s, n=50):
+        if not s:
+            return "<i>not set</I>"
+        return s if len(s) <= n else s[:n] + "…"
+
+    return (
+        "📝 <b>AD CONTENT</b>\n\n"
+        f"<b>Free+ad Content:</b>\n{trunc(ps.free_ad_content)}\n\n"
+        f"<b>Free+ad URL:</b> {ps.free_ad_url or '—'}\n\n"
+        f"<b>Personal Content:</b>\n{trunc(ps.personal_ad_content)}\n\n"
+        f"<b>Personal URL:</b> {ps.personal_ad_url or '—'}\n\n"
+        f"<b>Personal Ads:</b> {'🟢 enabled' if ps.ads_enabled_for_personal else '⚪️ disabled'}\n"
+        f"<b>On Events:</b> {'🟢 yes' if ps.ad_on_events else '⚪️ no'}\n"
+        f"<b>On Sessions:</b> {'🟢 yes' if ps.ad_on_sessions else '⚪️ no'}\n"
+        f"<b>On Summaries:</b> {'🟢 yes' if getattr(ps, 'ad_on_summaries', False) else '⚪️ no'}"
+    )
+
+
+@router.callback_query(F.data == "admin:ads")
+async def ads_menu(call: CallbackQuery, session: AsyncSession, is_admin: bool) -> None:
+    if not await _require_admin(call, is_admin):
+        return
+    ps = await get_platform_settings(session)
+    await call.answer()
+    try:
+        await call.message.edit_text(_ads_menu_text(ps), reply_markup=_ads_menu_kb(ps))
+    except Exception:
+        await call.message.answer(_ads_menu_text(ps), reply_markup=_ads_menu_kb(ps))
+
+
+@router.callback_query(F.data.startswith("admin:ads:toggle:"))
+async def ads_toggle(
+    call: CallbackQuery, session: AsyncSession, is_admin: bool,
 ) -> None:
     if not await _require_admin(call, is_admin):
         return
+    field = call.data.split(":")[3]
+    ps = await get_platform_settings(session)
+    if ps is None:
+        await call.answer("Settings row missing", show_alert=True)
+        return
+    if not hasattr(ps, field):
+        await call.answer("Unknown field", show_alert=True)
+        return
+
+    new_val = not bool(getattr(ps, field))
+    await update_platform_settings(session, **{field: new_val})
+    await call.answer("Updated")
+    ps = await get_platform_settings(session)
+    try:
+        await call.message.edit_text(_ads_menu_text(ps), reply_markup=_ads_menu_kb(ps))
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("admin:ads:edit:"))
+async def ads_edit_start(
+    call: CallbackQuery, state: FSMContext, is_admin: bool,
+) -> None:
+    if not await _require_admin(call, is_admin):
+        return
+    field = call.data.split(":")[3]
+    mapping = {
+        "free_content": (AdForm.free_content, "Free+ad content"),
+        "free_url": (AdForm.free_url, "Free+ad URL"),
+        "personal_content": (AdForm.personal_content, "Personal ad content"),
+        "personal_url": (AdForm.personal_url, "Personal ad URL"),
+    }
+    if field not in mapping:
+        await call.answer("Unknown field", show_alert=True)
+        return
+
+    st, label = mapping[field]
+    await state.clear()
+    await state.set_state(st)
+    await state.update_data(field=field)
+    await call.answer()
+    await call.message.answer(
+        f"✏️ <b>EDIT {label.upper()}</b>\n\n"
+        f"Send the new value. Send <code>-</code> (single dash) to clear the field.\n\n"
+        f"Tap 📝 Ad Content again after saving to return to the menu.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Back to ads menu", callback_data="admin:ads")],
+        ]),
+    )
+
+
+async def _save_ad_field(
+    message: Message, session: AsyncSession, field: str, label: str,
+) -> None:
+    val = (message.text or "").strip()
+    val = None if val == "-" else (val or None)
+    await update_platform_settings(session, **{field: val})
+    await message.answer(
+        f"✅ {label} updated.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📝 Back to ads menu", callback_data="admin:ads")],
+            [InlineKeyboardButton(text="🏠 Admin menu", callback_data="admin:menu")],
+        ]),
+    )
+
+
+@router.message(AdForm.free_content)
+async def set_free_content(message: Message, state: FSMContext, session: AsyncSession, is_admin: bool) -> None:
+    if not is_admin:
+        await state.clear()
+        return
+    await _save_ad_field(message, session, "free_ad_content", "Free+ad content")
+    await state.clear()
+
+
+@router.message(AdForm.free_url)
+async def set_free_url(message: Message, state: FSMContext, session: AsyncSession, is_admin: bool) -> None:
+    if not is_admin:
+        await state.clear()
+        return
+    await _save_ad_field(message, session, "free_ad_url", "Free+ad URL")
+    await state.clear()
+
+
+@router.message(AdForm.personal_content)
+async def set_personal_content(message: Message, state: FSMContext, session: AsyncSession, is_admin: bool) -> None:
+    if not is_admin:
+        await state.clear()
+        return
+    await _save_ad_field(message, session, "personal_ad_content", "Personal content")
+    await state.clear()
+
+
+@router.message(AdForm.personal_url)
+async def set_personal_url(message: Message, state: FSMContext, session: AsyncSession, is_admin: bool) -> None:
+    if not is_admin:
+        await state.clear()
+        return
+    await _save_ad_field(message, session, "personal_ad_url", "Personal URL")
+    await state.clear()
+
+
+# ---------------------------------------------------------------- plan CRUD
+def _plans_list_kb(plans: list[SubscriptionPlan]) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for plan in plans:
+        status = "🟢" if plan.is_active else "⚪️"
+        price = plan.price_cents / 100
+        rows.append([InlineKeyboardButton(
+            text=f"{status} {plan.name}  ·  ${price:.2f}  ·  {plan.duration_days}d",
+            callback_data=f"admin:plans:view:{plan.id}",
+        )])
+    rows.append([InlineKeyboardButton(text="➕ Add Plan", callback_data="admin:plans:add")])
+    rows.append([InlineKeyboardButton(text="⬅️ Back to Dashboard", callback_data="admin:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _plan_detail_kb(plan: SubscriptionPlan) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✏️ Name", callback_data=f"admin:plans:edit:{plan.id}:name"),
+            InlineKeyboardButton(text="⏱ Duration", callback_data=f"admin:plans:edit:{plan.id}:duration"),
+            InlineKeyboardButton(text="💰 Price", callback_data=f"admin:plans:edit:{plan.id}:price"),
+        ],
+        [
+            InlineKeyboardButton(
+                text="⚪️ Disable" if plan.is_active else "🟢 Enable",
+                callback_data=f"admin:plans:toggle:{plan.id}",
+            ),
+        ],
+        [
+            InlineKeyboardButton(text="🗑 Delete", callback_data=f"admin:plans:delete:{plan.id}"),
+        ],
+        [
+            InlineKeyboardButton(text="⬅️ Back to plans", callback_data="admin:plans"),
+        ],
+    ])
+
+
+def _plan_confirm_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Create plan", callback_data="admin:plans:add_confirm")],
+        [InlineKeyboardButton(text="❌ Cancel", callback_data="admin:plans:cancel")],
+    ])
+
+
+def _plan_delete_confirm_kb(plan_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="✅ Yes, delete permanently",
+            callback_data=f"admin:plans:delete_yes:{plan_id}",
+        )],
+        [InlineKeyboardButton(
+            text="❌ Cancel",
+            callback_data=f"admin:plans:view:{plan_id}",
+        )],
+    ])
+
+
+def _cancel_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ Cancel", callback_data="admin:plans:cancel")],
+    ])
+
+
+def _plan_detail_text(plan: SubscriptionPlan) -> str:
+    price = plan.price_cents / 100
+    return (
+        f"💳 <b>{plan.name}</b>\n\n"
+        f"⏱ Duration: <b>{plan.duration_days} days</b>\n"
+        f"💰 Price: <b>${price:.2f} {plan.currency}</b>\n"
+        f"📊 Display order: {plan.display_order}\n"
+        f"📡 Status: <b>{'🟢 active' if plan.is_active else '⚪️ disabled'}</b>\n\n"
+        f"<i>Plan ID: {plan.id}</I>"
+    )
+
+
+@router.callback_query(F.data == "admin:plans")
+async def list_plans(
+    call: CallbackQuery, session: AsyncSession, is_admin: bool, state: FSMContext,
+) -> None:
+    if not await _require_admin(call, is_admin):
+        return
+    # Clear any in-flight FSM state (covers the cancel path)
+    try:
+        await state.clear()
+    except Exception:
+        pass
     await call.answer()
 
     plans = list(
@@ -294,10 +457,20 @@ async def list_plans(
         await call.message.answer(text, reply_markup=_plans_list_kb(plans))
 
 
-# ---------------------------------------------------------------- plan detail
+@router.callback_query(F.data == "admin:plans:cancel")
+async def cancel_plan_fsm(
+    call: CallbackQuery, session: AsyncSession, is_admin: bool, state: FSMContext,
+) -> None:
+    if not await _require_admin(call, is_admin):
+        return
+    await state.clear()
+    await call.answer("Cancelled")
+    await list_plans(call, session, is_admin, state)
+
+
 @router.callback_query(F.data.startswith("admin:plans:view:"))
 async def view_plan(
-    call: CallbackQuery, session: AsyncSession, is_admin: bool
+    call: CallbackQuery, session: AsyncSession, is_admin: bool,
 ) -> None:
     if not await _require_admin(call, is_admin):
         return
@@ -306,27 +479,16 @@ async def view_plan(
     if plan is None:
         await call.answer("Plan not found", show_alert=True)
         return
-
     await call.answer()
-    price = plan.price_cents / 100
-    text = (
-        f"💳 <b>{plan.name}</b>\n\n"
-        f"⏱ Duration: <b>{plan.duration_days} days</b>\n"
-        f"💰 Price: <b>${price:.2f} {plan.currency}</b>\n"
-        f"📊 Display order: {plan.display_order}\n"
-        f"📡 Status: <b>{'🟢 active' if plan.is_active else '⚪️ disabled'}</b>\n\n"
-        f"<i>Plan ID: {plan.id}</i>"
-    )
     try:
-        await call.message.edit_text(text, reply_markup=_plan_detail_kb(plan))
+        await call.message.edit_text(_plan_detail_text(plan), reply_markup=_plan_detail_kb(plan))
     except Exception:
-        await call.message.answer(text, reply_markup=_plan_detail_kb(plan))
+        await call.message.answer(_plan_detail_text(plan), reply_markup=_plan_detail_kb(plan))
 
 
-# ---------------------------------------------------------------- toggle active
 @router.callback_query(F.data.startswith("admin:plans:toggle:"))
 async def toggle_plan(
-    call: CallbackQuery, session: AsyncSession, is_admin: bool
+    call: CallbackQuery, session: AsyncSession, is_admin: bool,
 ) -> None:
     if not await _require_admin(call, is_admin):
         return
@@ -335,35 +497,21 @@ async def toggle_plan(
     if plan is None:
         await call.answer("Plan not found", show_alert=True)
         return
-
     plan.is_active = not plan.is_active
     await session.commit()
     await call.answer("Enabled" if plan.is_active else "Disabled")
-
-    # Re-render detail
-    price = plan.price_cents / 100
-    text = (
-        f"💳 <b>{plan.name}</b>\n\n"
-        f"⏱ Duration: <b>{plan.duration_days} days</b>\n"
-        f"💰 Price: <b>${price:.2f} {plan.currency}</b>\n"
-        f"📊 Display order: {plan.display_order}\n"
-        f"📡 Status: <b>{'🟢 active' if plan.is_active else '⚪️ disabled'}</b>\n\n"
-        f"<i>Plan ID: {plan.id}</i>"
-    )
     try:
-        await call.message.edit_text(text, reply_markup=_plan_detail_kb(plan))
+        await call.message.edit_text(_plan_detail_text(plan), reply_markup=_plan_detail_kb(plan))
     except Exception:
         pass
 
 
-# ---------------------------------------------------------------- delete
 @router.callback_query(F.data.startswith("admin:plans:delete:"))
 async def delete_plan_prompt(
-    call: CallbackQuery, session: AsyncSession, is_admin: bool
+    call: CallbackQuery, session: AsyncSession, is_admin: bool,
 ) -> None:
     if not await _require_admin(call, is_admin):
         return
-    # Guard against matching "delete_yes:" — that's handled below
     if call.data.startswith("admin:plans:delete_yes:"):
         return
     plan_id = int(call.data.split(":")[3])
@@ -372,7 +520,6 @@ async def delete_plan_prompt(
         await call.answer("Plan not found", show_alert=True)
         return
 
-    # Check for payment history — refuse hard delete if any
     payment_count = (
         await session.execute(
             select(func.count(Payment.id)).where(Payment.plan_id == plan_id)
@@ -394,18 +541,14 @@ async def delete_plan_prompt(
         f"This is permanent. No payments reference this plan, so deletion is safe."
     )
     try:
-        await call.message.edit_text(
-            text, reply_markup=_plan_delete_confirm_kb(plan_id)
-        )
+        await call.message.edit_text(text, reply_markup=_plan_delete_confirm_kb(plan_id))
     except Exception:
-        await call.message.answer(
-            text, reply_markup=_plan_delete_confirm_kb(plan_id)
-        )
+        await call.message.answer(text, reply_markup=_plan_delete_confirm_kb(plan_id))
 
 
 @router.callback_query(F.data.startswith("admin:plans:delete_yes:"))
 async def delete_plan_confirm(
-    call: CallbackQuery, session: AsyncSession, is_admin: bool
+    call: CallbackQuery, session: AsyncSession, is_admin: bool, state: FSMContext,
 ) -> None:
     if not await _require_admin(call, is_admin):
         return
@@ -414,17 +557,15 @@ async def delete_plan_confirm(
     if plan is None:
         await call.answer("Plan already deleted", show_alert=True)
         return
-
     await session.delete(plan)
     await session.commit()
     await call.answer("Plan deleted")
-    await list_plans(call, session, is_admin)
+    await list_plans(call, session, is_admin, state)
 
 
-# ---------------------------------------------------------------- add flow (FSM)
 @router.callback_query(F.data == "admin:plans:add")
 async def add_plan_start(
-    call: CallbackQuery, state: FSMContext, is_admin: bool
+    call: CallbackQuery, state: FSMContext, is_admin: bool,
 ) -> None:
     if not await _require_admin(call, is_admin):
         return
@@ -446,10 +587,7 @@ async def add_plan_name(message: Message, state: FSMContext, is_admin: bool) -> 
         return
     name = (message.text or "").strip()
     if not name or len(name) > 64:
-        await message.answer(
-            "Name must be 1–64 characters. Try again.",
-            reply_markup=_cancel_kb(),
-        )
+        await message.answer("Name must be 1–64 characters. Try again.", reply_markup=_cancel_kb())
         return
     await state.update_data(name=name)
     await state.set_state(PlanForm.add_duration)
@@ -481,15 +619,14 @@ async def add_plan_duration(message: Message, state: FSMContext, is_admin: bool)
     await message.answer(
         f"<b>Duration:</b> {duration} days\n\n"
         f"<b>Step 3 of 3 — Price</b>\n\n"
-        f"Send the price in <b>USD cents</b> (e.g. <code>1500</code> for $15.00, "
-        f"<code>4000</code> for $40.00).",
+        f"Send the price in <b>USD cents</b> (e.g. <code>1500</code> for $15.00).",
         reply_markup=_cancel_kb(),
     )
 
 
 @router.message(PlanForm.add_price)
 async def add_plan_price(
-    message: Message, state: FSMContext, session: AsyncSession, is_admin: bool
+    message: Message, state: FSMContext, session: AsyncSession, is_admin: bool,
 ) -> None:
     if not is_admin:
         await state.clear()
@@ -513,14 +650,12 @@ async def add_plan_price(
         await message.answer("Session expired. Start again.", reply_markup=_admin_menu_kb())
         return
 
-    # Suggest display_order = max+1
     max_order = (
         await session.execute(
             select(func.coalesce(func.max(SubscriptionPlan.display_order), 0))
         )
     ).scalar_one()
     next_order = max_order + 1
-
     await state.update_data(price_cents=price_cents, display_order=next_order)
 
     price_str = f"${price_cents / 100:.2f}"
@@ -537,43 +672,34 @@ async def add_plan_price(
 
 @router.callback_query(F.data == "admin:plans:add_confirm")
 async def add_plan_confirm(
-    call: CallbackQuery, state: FSMContext, session: AsyncSession, is_admin: bool
+    call: CallbackQuery, state: FSMContext, session: AsyncSession, is_admin: bool,
 ) -> None:
     if not await _require_admin(call, is_admin):
         return
-
     data = await state.get_data()
     name = data.get("name")
     duration = data.get("duration_days")
     price_cents = data.get("price_cents")
     display_order = data.get("display_order")
-
     if not (name and duration and price_cents and display_order is not None):
         await state.clear()
         await call.answer("Session expired. Start again.", show_alert=True)
-        await list_plans(call, session, is_admin)
+        await list_plans(call, session, is_admin, state)
         return
-
     plan = SubscriptionPlan(
-        name=name,
-        duration_days=duration,
-        price_cents=price_cents,
-        currency="USD",
-        is_active=True,
-        display_order=display_order,
+        name=name, duration_days=duration, price_cents=price_cents,
+        currency="USD", is_active=True, display_order=display_order,
     )
     session.add(plan)
     await session.commit()
     await state.clear()
-
     await call.answer(f"✅ Created: {name}")
-    await list_plans(call, session, is_admin)
+    await list_plans(call, session, is_admin, state)
 
 
-# ---------------------------------------------------------------- edit flow
 @router.callback_query(F.data.startswith("admin:plans:edit:"))
 async def edit_plan_start(
-    call: CallbackQuery, state: FSMContext, session: AsyncSession, is_admin: bool
+    call: CallbackQuery, state: FSMContext, session: AsyncSession, is_admin: bool,
 ) -> None:
     if not await _require_admin(call, is_admin):
         return
@@ -583,21 +709,17 @@ async def edit_plan_start(
         return
     plan_id = int(parts[3])
     field = parts[4]
-
     if field not in {"name", "duration", "price"}:
         await call.answer("Invalid field", show_alert=True)
         return
-
     plan = await session.get(SubscriptionPlan, plan_id)
     if plan is None:
         await call.answer("Plan not found", show_alert=True)
         return
-
     await state.clear()
     await state.set_state(PlanForm.edit_value)
     await state.update_data(plan_id=plan_id, field=field)
     await call.answer()
-
     prompts = {
         "name": "Send the new name.",
         "duration": "Send the new duration in days (whole number).",
@@ -613,12 +735,11 @@ async def edit_plan_start(
 
 @router.message(PlanForm.edit_value)
 async def edit_plan_value(
-    message: Message, state: FSMContext, session: AsyncSession, is_admin: bool
+    message: Message, state: FSMContext, session: AsyncSession, is_admin: bool,
 ) -> None:
     if not is_admin:
         await state.clear()
         return
-
     data = await state.get_data()
     plan_id = data.get("plan_id")
     field = data.get("field")
@@ -626,7 +747,6 @@ async def edit_plan_value(
         await state.clear()
         await message.answer("Session expired.", reply_markup=_admin_menu_kb())
         return
-
     plan = await session.get(SubscriptionPlan, plan_id)
     if plan is None:
         await state.clear()
@@ -634,7 +754,6 @@ async def edit_plan_value(
         return
 
     text = (message.text or "").strip()
-
     if field == "name":
         if not text or len(text) > 64:
             await message.answer("Name must be 1–64 characters. Try again.", reply_markup=_cancel_kb())
@@ -646,7 +765,7 @@ async def edit_plan_value(
             if duration < 1 or duration > 3650:
                 raise ValueError
         except (ValueError, TypeError):
-            await message.answer("Duration must be a whole number 1–3650. Try again.", reply_markup=_cancel_kb())
+            await message.answer("Duration must be 1–3650. Try again.", reply_markup=_cancel_kb())
             return
         plan.duration_days = duration
     elif field == "price":
@@ -655,24 +774,13 @@ async def edit_plan_value(
             if price_cents < 1 or price_cents > 10_000_000:
                 raise ValueError
         except (ValueError, TypeError):
-            await message.answer("Price must be a whole number of cents. Try again.", reply_markup=_cancel_kb())
+            await message.answer("Price must be whole cents. Try again.", reply_markup=_cancel_kb())
             return
         plan.price_cents = price_cents
 
     await session.commit()
     await state.clear()
-
-    # Re-render detail
-    price = plan.price_cents / 100
-    detail_text = (
-        f"💳 <b>{plan.name}</b>\n\n"
-        f"⏱ Duration: <b>{plan.duration_days} days</b>\n"
-        f"💰 Price: <b>${price:.2f} {plan.currency}</b>\n"
-        f"📊 Display order: {plan.display_order}\n"
-        f"📡 Status: <b>{'🟢 active' if plan.is_active else '⚪️ disabled'}</b>\n\n"
-        f"<i>Plan ID: {plan.id}</i>"
-    )
     await message.answer(
-        f"✅ Plan updated.\n\n{detail_text}",
+        f"✅ Plan updated.\n\n{_plan_detail_text(plan)}",
         reply_markup=_plan_detail_kb(plan),
     )

@@ -31,19 +31,13 @@ def render_multiselect(spec: MultiSelectSpec, selected: set[str]) -> InlineKeybo
     if spec.allow_all:
         mark = "✅" if "__all__" in selected else "▫️"
         rows.append([
-            InlineKeyboardButton(
-                text=f"{mark} 🌎 All",
-                callback_data=f"{cb_base}__all__",
-            )
+            InlineKeyboardButton(text=f"{mark} 🌎 All", callback_data=f"{cb_base}__all__")
         ])
 
     for opt in spec.options:
         mark = "✅" if opt.value in selected else "▫️"
         row.append(
-            InlineKeyboardButton(
-                text=f"{mark} {opt.label}",
-                callback_data=f"{cb_base}{opt.value}",
-            )
+            InlineKeyboardButton(text=f"{mark} {opt.label}", callback_data=f"{cb_base}{opt.value}")
         )
         if len(row) == spec.columns:
             rows.append(row)
@@ -60,7 +54,7 @@ def render_multiselect(spec: MultiSelectSpec, selected: set[str]) -> InlineKeybo
 
 def render_multiselect_text(spec: MultiSelectSpec, selected: set[str]) -> str:
     if not selected:
-        chosen = "<i>nothing selected yet</i>"
+        chosen = "<i>nothing selected yet</I>"
     elif "__all__" in selected:
         chosen = "<b>All</b>"
     else:
@@ -96,24 +90,6 @@ def destinations_menu(rows: list[tuple[int, str, bool]]) -> InlineKeyboardMarkup
 
 
 def add_destination_deeplink_menu(bot_username: str) -> InlineKeyboardMarkup:
-    """Deep-link menu for adding the bot to a group or channel.
-
-    Uses Telegram's native chat-picker deep links, which run on every client
-    (Desktop, Android, iOS, Web) — unlike KeyboardButtonRequestChat, whose
-    "add bot + grant rights" step is inconsistent across clients.
-
-    Channel link: ?startchannel&admin=post_messages
-      - startchannel is a bare flag; it takes no payload
-      - admin=post_messages is required for the bot to post in channels
-
-    Group link: ?startgroup=join&admin=post_messages
-      - startgroup=join (non-empty payload) suppresses the Telegram Desktop
-        bug where a bare startgroup causes a spurious /start in the group
-      - admin=post_messages ensures the bot is promoted to admin, matching
-        the "give it admin rights" requirement
-
-    bot_username must NOT include the leading '@'.
-    """
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(
@@ -133,3 +109,50 @@ def back(callback: str, label: str = "⬅️ Back") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text=label, callback_data=callback)]]
     )
+
+
+# --------------------------------------------------------------- subscription
+def subscription_status_kb(dest_id: int, tier: str | None) -> InlineKeyboardMarkup:
+    """Buttons for the /subscription status screen — varies by current tier."""
+    if tier == "trial":
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="💳 Upgrade to Paid", callback_data=f"sub:plans:{dest_id}")],
+            [InlineKeyboardButton(text="📢 Switch to Free + ad", callback_data=f"sub:free_ad:{dest_id}")],
+            [InlineKeyboardButton(text="⬅️ Back", callback_data=f"dst:view:{dest_id}")],
+        ])
+    if tier == "trial_grace":
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📢 Continue with Free + ad", callback_data=f"sub:grace_continue:{dest_id}")],
+            [InlineKeyboardButton(text="💳 Subscribe now", callback_data=f"sub:grace_subscribe:{dest_id}")],
+            [InlineKeyboardButton(text="⬅️ Back", callback_data=f"dst:view:{dest_id}")],
+        ])
+    if tier == "paid":
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="💳 Extend", callback_data=f"sub:plans:{dest_id}")],
+            [InlineKeyboardButton(text="📢 Downgrade to Free + ad", callback_data=f"sub:free_ad:{dest_id}")],
+            [InlineKeyboardButton(text="⬅️ Back", callback_data=f"dst:view:{dest_id}")],
+        ])
+    if tier in ("free_ad", "expired"):
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="💳 Subscribe to remove ads", callback_data=f"sub:plans:{dest_id}")],
+            [InlineKeyboardButton(text="⬅️ Back", callback_data=f"dst:view:{dest_id}")],
+        ])
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ Back", callback_data=f"dst:view:{dest_id}")],
+    ])
+
+
+def trial_grace_kb(dest_id: int) -> InlineKeyboardMarkup:
+    """Template C — shown by scheduler when trial expires."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📢 Continue with Free + ad", callback_data=f"sub:grace_continue:{dest_id}")],
+        [InlineKeyboardButton(text="💳 Subscribe now", callback_data=f"sub:grace_subscribe:{dest_id}")],
+    ])
+
+
+def paid_expiry_kb(dest_id: int) -> InlineKeyboardMarkup:
+    """Shown by scheduler when paid subscription expires."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💳 Resubscribe", callback_data=f"sub:plans:{dest_id}")],
+        [InlineKeyboardButton(text="📢 Switch to Free + ad", callback_data=f"sub:free_ad:{dest_id}")],
+    ])
