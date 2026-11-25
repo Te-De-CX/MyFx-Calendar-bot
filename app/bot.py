@@ -7,19 +7,8 @@ from aiogram.types import ErrorEvent
 
 from app.config import get_settings
 from app.handlers import (
-    admin,
-    alerts,
-    calendar,
-    dashboard,
-    destination_preferences,
-    destinations,
-    fallback,
-    gate,
-    onboarding,
-    preferences,
-    sessions,
-    settings,
-    start,
+    admin, alerts, calendar, dashboard, destination_preferences, destinations,
+    fallback, gate, onboarding, preferences, sessions, settings, start, subscription,
 )
 from app.middlewares.context import ContextMiddleware
 from app.middlewares.logging import LoggingMiddleware
@@ -35,10 +24,7 @@ def build_bot() -> Bot:
 
 
 async def _on_error(event: ErrorEvent) -> bool:
-    log.exception(
-        "UNHANDLED EXCEPTION while processing update",
-        exc_info=event.exception,
-    )
+    log.exception("UNHANDLED EXCEPTION while processing update", exc_info=event.exception)
     return True
 
 
@@ -53,9 +39,6 @@ def build_dispatcher() -> Dispatcher:
 
     dp.errors.register(_on_error)
 
-    # Order matters. `destination_preferences` is registered after
-    # `destinations` so the `dst:*` callbacks reach the right handler first.
-    # `dpm:*` and `dpms:*` namespaces only exist in destination_preferences.
     dp.include_router(start.router)
     dp.include_router(onboarding.router)
     dp.include_router(gate.router)
@@ -65,6 +48,7 @@ def build_dispatcher() -> Dispatcher:
     dp.include_router(preferences.router)
     dp.include_router(destinations.router)
     dp.include_router(destination_preferences.router)
+    dp.include_router(subscription.router)
     dp.include_router(alerts.router)
     dp.include_router(admin.router)
     dp.include_router(dashboard.router)

@@ -5,11 +5,10 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
-    Destination, EconomicEvent, Notification, SyncState, User, UserPreference,
+    Destination, EconomicEvent, Notification, PlatformSettings, SyncState, User, UserPreference,
 )
 
 
-# ------------------------------------------------------------------ users
 async def get_or_create_user(session: AsyncSession, tg_user) -> User:
     stmt = select(User).where(User.telegram_id == tg_user.id)
     user = (await session.execute(stmt)).scalar_one_or_none()
@@ -48,16 +47,9 @@ async def get_user_by_id(session: AsyncSession, user_id: int) -> User | None:
     return (await session.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
 
 
-# ------------------------------------------------------------------ events
 async def upsert_events(
     session: AsyncSession, rows: list[dict]
 ) -> tuple[int, int, list[int]]:
-    """Insert new events, update existing ones.
-
-    Returns (inserted, updated, time_changed_event_ids). The third value
-    lists events whose event_time was moved by this sync — callers should
-    cancel their pending notifications so the scheduler rebuilds them.
-    """
     if not rows:
         return 0, 0, []
 
@@ -100,7 +92,6 @@ async def upsert_events(
                 setattr(event, field, new_value)
                 changed = True
 
-        # actual only ever moves forward from null -> value
         if row.get("actual") and not event.actual:
             event.actual = row["actual"]
             changed = True
@@ -117,11 +108,6 @@ async def upsert_events(
 async def delete_pending_notifications_for_event(
     session: AsyncSession, event_id: int
 ) -> int:
-    """Drop unsent notifications for an event whose release_time moved.
-
-    Sent notifications stay as history; only pending ones are removed so
-    the scheduler re-materializes them with the new schedule.
-    """
     stmt = delete(Notification).where(
         Notification.event_id == event_id,
         Notification.status == "pending",
@@ -154,7 +140,6 @@ async def events_between(
     return list((await session.execute(stmt)).scalars().all())
 
 
-# ------------------------------------------------------------------ destinations
 async def active_destinations(session: AsyncSession) -> list[Destination]:
     stmt = (
         select(Destination)
@@ -175,7 +160,6 @@ async def get_destination(session: AsyncSession, destination_id: int) -> Destina
     ).scalar_one_or_none()
 
 
-# ------------------------------------------------------------------ notifications
 async def claim_pending_notifications(
     session: AsyncSession, now: datetime, limit: int = 200
 ) -> list[Notification]:
@@ -189,7 +173,6 @@ async def claim_pending_notifications(
     return list((await session.execute(stmt)).scalars().all())
 
 
-# ------------------------------------------------------------------ sync state
 async def get_sync_state(session: AsyncSession, key: str) -> dict | None:
     row = await session.get(SyncState, key)
     return dict(row.value) if row else None
@@ -206,3 +189,21 @@ async def set_sync_state(session: AsyncSession, key: str, value: dict) -> None:
     )
     await session.execute(stmt)
     await session.commit()
+
+
+async def get_platform_settings(session: AsyncSession) -> PlatformSettings | None:
+    return await session.get(PlatformSettings, 1)
+
+
+async def update_platform_settings(
+    session: AsyncSession, **fields
+) -> PlatformSettings | None:
+    ps = await session.get(PlatformSettings, 1)
+    if ps is None:
+        return None
+    for k, v in fields.items():
+        if hasattr(ps, k):
+            setattr(ps, k, v)
+    await session.commit()
+    await session.refresh(ps)
+    return ps

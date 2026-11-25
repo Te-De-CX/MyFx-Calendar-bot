@@ -54,6 +54,11 @@ class Settings(BaseSettings):
     trial_enabled: bool = True
     trial_days: int = 14
 
+    # After trial_expires_at passes, give the user this many hours of
+    # ad-free alerts + explicit choice (Template C) before auto-downgrade.
+    # Applies to trial. Paid expiry uses paid_grace_hours (same pattern).
+    trial_grace_hours: int = 24
+
     # Grace period after paid subscription expires before the destination
     # auto-downgrades to free+ad. Keeps paid users from having an abrupt
     # day-zero cutoff.
