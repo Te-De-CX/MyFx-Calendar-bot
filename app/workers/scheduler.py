@@ -296,14 +296,12 @@ class NotificationScheduler:
         url = ps.personal_ad_url if is_personal else ps.free_ad_url
         if not content:
             return None
-        block = f"\n\n{DIVIDER}\n\n📢 <i>Sponsored</i>\n\n{content}"
+        block = f"\n{DIVIDER}\n📢 <b>Sponsored</b>\n\n{content}"
         if url:
             block += f"\n\n🔗 <a href=\"{url}\">Learn more</a>"
         return block
 
     # ------------------------------------------------------------ events / sessions
-    # [unchanged from your current file — I'm preserving the rest verbatim]
-
     async def _materialize_events(self, session, now: datetime) -> None:
         horizon = now + timedelta(minutes=settings.materialize_horizon_min)
         upcoming = await events_between(session, now - timedelta(minutes=10), horizon)
