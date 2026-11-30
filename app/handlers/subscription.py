@@ -1,13 +1,13 @@
 """Subscription status and tier-change handlers.
 
 Namespaces:
-  sub:view:{dest_id}            — status screen (Template D)
-  sub:plans:{dest_id}           — plan picker (Template E)
-  sub:choose_plan:{dest_id}:{plan_id} — plan chosen (Phase 3 wires payment)
+  sub:view:{dest_id}            — status screen
+  sub:plans:{dest_id}           — plan picker
+  sub:choose_plan:{dest_id}:{plan_id} — plan chosen → method picker or payment
   sub:free_ad:{dest_id}         — user self-downgrades to free_ad
   sub:downgrade:{dest_id}       — legacy alias for sub:free_ad
-  sub:grace_continue:{dest_id}  — trial_grace → free_ad (Template C button 1)
-  sub:grace_subscribe:{dest_id} — trial_grace → plan picker (Template C button 2)
+  sub:grace_continue:{dest_id}  — trial_grace → free_ad
+  sub:grace_subscribe:{dest_id} — trial_grace → plan picker
 """
 
 import logging
@@ -21,7 +21,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.db.models import Destination, SubscriptionPlan, User
-from app.keyboards.inline import subscription_status_kb
+from app.keyboards.inline import payment_method_picker_kb, subscription_status_kb
+from app.services.payment_methods import get_available_methods
 from app.utils.timezones import utcnow
 
 log = logging.getLogger(__name__)
@@ -173,7 +174,7 @@ async def free_ad(call: CallbackQuery, session: AsyncSession, user: User) -> Non
 
 @router.callback_query(F.data.startswith("sub:downgrade:"))
 async def downgrade_legacy(call: CallbackQuery, session: AsyncSession, user: User) -> None:
-    """Legacy alias for sub:free_ad — keep in case old buttons are in chat history."""
+    """Legacy alias for sub:free_ad."""
     await free_ad(call, session, user)
 
 
@@ -192,11 +193,7 @@ async def grace_continue(call: CallbackQuery, session: AsyncSession, user: User)
 
 @router.callback_query(F.data.startswith("sub:grace_subscribe:"))
 async def grace_subscribe(call: CallbackQuery, session: AsyncSession, user: User) -> None:
-    """Grace button → plan picker."""
     dest_id = int(call.data.split(":")[2])
-    # Rewrite callback data and delegate to sub:plans handler
-    call_data = f"sub:plans:{dest_id}"
-    # Manually invoke show_plans logic
     dest = await _owned(session, user, dest_id)
     if dest is None:
         await call.answer("Destination not found", show_alert=True)
@@ -240,10 +237,7 @@ async def _render_plan_picker(
         price = p.price_cents / 100
         lines.append(f"• {p.name} — <b>${price:.2f}</b> ({p.duration_days} days)")
 
-    lines += [
-        "",
-        "<i>Payment flow coming soon. Tap a plan to see instructions.</I>",
-    ]
+    lines += ["", "<i>Tap a plan to continue to payment.</I>"]
 
     buttons: list[list[InlineKeyboardButton]] = []
     for p in plans:
@@ -299,26 +293,36 @@ async def choose_plan(
         await call.answer("Plan no longer available", show_alert=True)
         return
 
+    methods = get_available_methods()
+    if not methods:
+        await call.answer(
+            "No payment method is configured yet. Please contact support.",
+            show_alert=True,
+        )
+        return
+
+    # Single method → skip picker, go straight to instructions
+    if len(methods) == 1:
+        key = next(iter(methods.keys()))
+        await call.answer()
+        from app.handlers.payments import create_and_show_payment
+        await create_and_show_payment(call, session, user, dest, plan, key)
+        return
+
+    # Multiple methods → show picker
     price = plan.price_cents / 100
-    contact = settings.manual_payment_contact or "@admin"
     text = (
-        f"💳 <b>{plan.name}</b>\n\n"
-        f"💰 Price: <b>${price:.2f} {plan.currency}</b>\n"
-        f"⏱ Duration: <b>{plan.duration_days} days</b>\n"
-        f"📩 For: <b>{dest.chat_title or dest.destination_type.title()}</b>\n\n"
-        f"<i>Payment gateway coming soon. To complete payment now, contact:</i>\n"
-        f"<b>{contact}</b>"
+        f"💳 <b>{plan.name} — {plan.currency}</b>\n\n"
+        f"<b>Amount:</b> ${price:.2f}\n"
+        f"<b>Duration:</b> {plan.duration_days} days\n"
+        f"<b>For:</b> {dest.chat_title or dest.destination_type.title()}\n\n"
+        f"Choose how you'd like to pay:"
     )
     await call.answer()
     try:
         await call.message.edit_text(
             text,
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(
-                    text="⬅️ Back to plans",
-                    callback_data=f"sub:plans:{dest_id}",
-                )],
-            ]),
+            reply_markup=payment_method_picker_kb(dest.id, plan.id, methods),
         )
     except TelegramBadRequest as exc:
         if "message is not modified" not in str(exc).lower():

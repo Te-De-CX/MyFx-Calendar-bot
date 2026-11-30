@@ -64,6 +64,11 @@ class Settings(BaseSettings):
     # day-zero cutoff.
     paid_grace_hours: int = 24
 
+    # How long a pending payment stays claimable before auto-expiring.
+    # Batch B adds the scheduler tick that enforces this; Batch A only
+    # sets expires_at on new payments.
+    payment_expiry_hours: int = 24
+
     # Master switch for the ad system. When False, no ads render anywhere.
     # Individual ad content + per-destination-type toggles live in the
     # platform_settings DB row (editable from admin panel).

@@ -8,7 +8,8 @@ from aiogram.types import ErrorEvent
 from app.config import get_settings
 from app.handlers import (
     admin, alerts, calendar, dashboard, destination_preferences, destinations,
-    fallback, gate, onboarding, preferences, sessions, settings, start, subscription,
+    fallback, gate, onboarding, payments, preferences, sessions, settings, start,
+    subscription,
 )
 from app.middlewares.context import ContextMiddleware
 from app.middlewares.logging import LoggingMiddleware
@@ -49,6 +50,7 @@ def build_dispatcher() -> Dispatcher:
     dp.include_router(destinations.router)
     dp.include_router(destination_preferences.router)
     dp.include_router(subscription.router)
+    dp.include_router(payments.router)
     dp.include_router(alerts.router)
     dp.include_router(admin.router)
     dp.include_router(dashboard.router)

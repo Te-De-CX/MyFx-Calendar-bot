@@ -156,3 +156,48 @@ def paid_expiry_kb(dest_id: int) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="💳 Resubscribe", callback_data=f"sub:plans:{dest_id}")],
         [InlineKeyboardButton(text="📢 Switch to Free + ad", callback_data=f"sub:free_ad:{dest_id}")],
     ])
+
+
+# --------------------------------------------------------------- payments
+def payment_method_picker_kb(dest_id: int, plan_id: int, methods: dict) -> InlineKeyboardMarkup:
+    """Method picker for plans with multiple available methods."""
+    rows = [
+        [InlineKeyboardButton(
+            text=method.display_name,
+            callback_data=f"pay:new:{dest_id}:{plan_id}:{key}",
+        )]
+        for key, method in methods.items()
+    ]
+    rows.append([InlineKeyboardButton(
+        text="⬅️ Back",
+        callback_data=f"sub:plans:{dest_id}",
+    )])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def payment_instructions_kb(payment_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="✅ I've paid",
+            callback_data=f"pay:claim:{payment_id}",
+        )],
+        [InlineKeyboardButton(
+            text="❌ Cancel",
+            callback_data=f"pay:cancel:{payment_id}",
+        )],
+    ])
+
+
+def admin_payment_dm_kb(payment_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="✅ Confirm",
+                callback_data=f"admin:pay:confirm:{payment_id}",
+            ),
+            InlineKeyboardButton(
+                text="❌ Reject",
+                callback_data=f"admin:pay:reject:{payment_id}",
+            ),
+        ],
+    ])

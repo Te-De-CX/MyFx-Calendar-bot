@@ -229,6 +229,10 @@ class Payment(Base, TimestampMixin):
         ForeignKey("users.id", ondelete="SET NULL")
     )
     note: Mapped[str | None] = mapped_column(Text)
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), index=True
+    )
+    rejection_reason: Mapped[str | None] = mapped_column(Text)
 
 
 class PlatformSettings(Base, TimestampMixin):

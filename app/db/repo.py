@@ -1,12 +1,14 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
-    Destination, EconomicEvent, Notification, PlatformSettings, SyncState, User, UserPreference,
+    Destination, EconomicEvent, Notification, Payment,
+    PlatformSettings, SubscriptionPlan, SyncState, User, UserPreference,
 )
+from app.utils.timezones import utcnow
 
 
 async def get_or_create_user(session: AsyncSession, tg_user) -> User:
@@ -207,3 +209,98 @@ async def update_platform_settings(
     await session.commit()
     await session.refresh(ps)
     return ps
+
+
+# ------------------------------------------------------------------ payments
+async def create_pending_payment(
+    session: AsyncSession,
+    *,
+    user_id: int,
+    dest_id: int,
+    plan_id: int,
+    amount_cents: int,
+    currency: str,
+    payment_method: str,
+    expires_at: datetime,
+) -> Payment:
+    payment = Payment(
+        user_id=user_id,
+        destination_id=dest_id,
+        plan_id=plan_id,
+        amount_cents=amount_cents,
+        currency=currency,
+        payment_method=payment_method,
+        status="pending",
+        expires_at=expires_at,
+    )
+    session.add(payment)
+    await session.commit()
+    await session.refresh(payment)
+    return payment
+
+
+async def get_payment(session: AsyncSession, payment_id: int) -> Payment | None:
+    return await session.get(Payment, payment_id)
+
+
+async def cancel_prior_pending(session: AsyncSession, dest_id: int) -> int:
+    stmt = (
+        update(Payment)
+        .where(Payment.destination_id == dest_id, Payment.status == "pending")
+        .values(status="cancelled")
+    )
+    result = await session.execute(stmt)
+    await session.commit()
+    return result.rowcount or 0
+
+
+async def mark_payment_awaiting_admin(
+    session: AsyncSession, payment_id: int, tx_hash: str
+) -> Payment | None:
+    payment = await session.get(Payment, payment_id)
+    if payment is None or payment.status != "pending":
+        return None
+    payment.status = "awaiting_admin"
+    payment.external_tx_id = tx_hash
+    await session.commit()
+    await session.refresh(payment)
+    return payment
+
+
+async def confirm_payment_and_upgrade(
+    session: AsyncSession, payment_id: int, admin_user_id: int
+) -> Payment | None:
+    payment = await session.get(Payment, payment_id)
+    if payment is None or payment.status != "awaiting_admin":
+        return None
+    plan = await session.get(SubscriptionPlan, payment.plan_id)
+    dest = await session.get(Destination, payment.destination_id)
+    if plan is None or dest is None:
+        return None
+
+    now = utcnow()
+    payment.status = "confirmed"
+    payment.confirmed_at = now
+    payment.confirmed_by_admin_id = admin_user_id
+
+    dest.subscription_tier = "paid"
+    dest.paid_until = now + timedelta(days=plan.duration_days)
+    dest.plan_id = plan.id
+
+    await session.commit()
+    await session.refresh(payment)
+    return payment
+
+
+async def reject_payment(
+    session: AsyncSession, payment_id: int, admin_user_id: int, reason: str
+) -> Payment | None:
+    payment = await session.get(Payment, payment_id)
+    if payment is None or payment.status != "awaiting_admin":
+        return None
+    payment.status = "rejected"
+    payment.rejection_reason = reason
+    payment.confirmed_by_admin_id = admin_user_id
+    await session.commit()
+    await session.refresh(payment)
+    return payment
