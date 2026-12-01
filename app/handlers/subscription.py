@@ -166,7 +166,21 @@ async def free_ad(call: CallbackQuery, session: AsyncSession, user: User) -> Non
     if dest is None:
         await call.answer("Destination not found", show_alert=True)
         return
-    if dest.subscription_tier not in ("trial", "trial_grace", "paid", "expired"):
+    # Paid users whose paid_until is still in the future cannot self-downgrade.
+    # They paid for that time and the UI no longer offers a downgrade button
+    # (see subscription_status_kb paid branch), but this guard also protects
+    # against stale inline buttons in chat history. Grace DM path (paid_until
+    # in past) still allows downgrade — that's the legitimate "subscription
+    # expired, choose" moment.
+    if dest.subscription_tier == "paid":
+        if dest.paid_until and dest.paid_until > utcnow():
+            await call.answer(
+                "Your subscription is still active. "
+                "You'll be able to switch after it expires.",
+                show_alert=True,
+            )
+            return
+    elif dest.subscription_tier not in ("trial", "trial_grace", "expired"):
         await call.answer("Nothing to downgrade", show_alert=True)
         return
     await _apply_free_ad(call, session, dest)

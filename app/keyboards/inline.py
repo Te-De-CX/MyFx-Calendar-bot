@@ -127,9 +127,10 @@ def subscription_status_kb(dest_id: int, tier: str | None) -> InlineKeyboardMark
             [InlineKeyboardButton(text="⬅️ Back", callback_data=f"dst:view:{dest_id}")],
         ])
     if tier == "paid":
+        # No downgrade button while paid — user paid for the time, they
+        # can't self-downgrade mid-term. Auto-downgrade happens at paid_until.
         return InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💳 Extend", callback_data=f"sub:plans:{dest_id}")],
-            [InlineKeyboardButton(text="📢 Downgrade to Free + ad", callback_data=f"sub:free_ad:{dest_id}")],
             [InlineKeyboardButton(text="⬅️ Back", callback_data=f"dst:view:{dest_id}")],
         ])
     if tier in ("free_ad", "expired"):

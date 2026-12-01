@@ -283,8 +283,16 @@ async def confirm_payment_and_upgrade(
     payment.confirmed_at = now
     payment.confirmed_by_admin_id = admin_user_id
 
+    # Extend existing active subscription rather than overwriting it.
+    # If the destination currently has paid time remaining (paid_until > now),
+    # stack the new plan's duration on top of the remaining time. Otherwise
+    # start fresh from now (covers new subscriptions and expired subscriptions
+    # that were in the grace window).
+    base = now
+    if dest.paid_until and dest.paid_until > now:
+        base = dest.paid_until
     dest.subscription_tier = "paid"
-    dest.paid_until = now + timedelta(days=plan.duration_days)
+    dest.paid_until = base + timedelta(days=plan.duration_days)
     dest.plan_id = plan.id
 
     await session.commit()
