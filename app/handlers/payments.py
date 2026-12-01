@@ -266,19 +266,29 @@ async def admin_confirm_payment(
         return
     await call.answer("Payment confirmed")
 
-    plan = await session.get(SubscriptionPlan, payment.plan_id)
     dest = await session.get(Destination, payment.destination_id)
     target_user = await session.get(User, payment.user_id)
-    duration = plan.duration_days if plan else 0
     dest_title = (dest.chat_title or dest.destination_type.title()) if dest else "destination"
+
+    # Total remaining days reflects the stacked paid_until
+    # (any prior remaining time + this plan's duration). For fresh
+    # subscriptions with no prior paid time, this equals plan.duration_days.
+    total_days = 0
+    expiry_str = "—"
+    if dest and dest.paid_until:
+        try:
+            total_days = max(0, (dest.paid_until - utcnow()).days)
+            expiry_str = dest.paid_until.strftime("%d %b %Y")
+        except Exception:
+            pass
 
     if target_user:
         try:
             await bot.send_message(
                 target_user.telegram_id,
                 f"🎉 <b>Subscription active!</b>\n\n"
-                f"<b>{dest_title}</b> is now on the <b>💳 Paid</b> plan "
-                f"for the next {duration} days.\n\n"
+                f"<b>{dest_title}</b> is now on the <b>💳 Paid</b> plan.\n\n"
+                f"<b>Expires:</b> {expiry_str} ({total_days} day(s) left)\n\n"
                 f"Ads are off. Thank you for subscribing!",
             )
         except Exception:
