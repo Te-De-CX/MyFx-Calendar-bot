@@ -312,3 +312,26 @@ async def reject_payment(
     await session.commit()
     await session.refresh(payment)
     return payment
+
+
+async def expire_stale_payments(
+    session: AsyncSession, now: datetime
+) -> list[Payment]:
+    """Mark pending/awaiting_admin payments past expires_at as expired.
+    Returns the list of expired payments for notification."""
+    stmt = (
+        select(Payment)
+        .where(
+            Payment.status.in_(("pending", "awaiting_admin")),
+            Payment.expires_at.is_not(None),
+            Payment.expires_at <= now,
+        )
+        .with_for_update(skip_locked=True)
+    )
+    payments = list((await session.execute(stmt)).scalars().all())
+    if not payments:
+        return []
+    for p in payments:
+        p.status = "expired"
+    await session.commit()
+    return payments

@@ -1,9 +1,11 @@
-"""Payment flow handlers (Phase 3 Batch A).
+"""Payment flow handlers (Phase 3).
 
 Namespaces:
   pay:new:{dest_id}:{plan_id}:{method}  — create payment + show instructions
   pay:claim:{payment_id}                — user taps "I've paid" → FSM asks for tx hash
   pay:cancel:{payment_id}               — user cancels pending payment
+  admin:payments                        — admin pending payments list
+  admin:pay:view:{payment_id}           — admin views one pending payment
   admin:pay:confirm:{payment_id}        — admin confirms → upgrade destination
   admin:pay:reject:{payment_id}         — admin rejects → FSM asks for reason
 """
@@ -18,6 +20,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message,
 )
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -27,7 +30,8 @@ from app.db.repo import (
     get_payment, mark_payment_awaiting_admin, reject_payment,
 )
 from app.keyboards.inline import (
-    admin_payment_dm_kb, payment_instructions_kb, payment_method_picker_kb,
+    admin_payment_dm_kb, admin_payment_view_kb, admin_payments_list_kb,
+    payment_instructions_kb, payment_method_picker_kb,
 )
 from app.services.payment_methods import get_method
 from app.utils.timezones import utcnow
@@ -53,6 +57,12 @@ async def _owned_dest(
 
 def _fmt_amount(cents: int, currency: str) -> str:
     return f"${cents / 100:.2f} {currency}"
+
+
+def _method_label(method_key: str) -> str:
+    return {"manual_usdt": "USDT (TRC20)", "manual_btc": "BTC"}.get(
+        method_key, method_key
+    )
 
 
 async def create_and_show_payment(
@@ -186,10 +196,6 @@ async def receive_tx_hash(
     user_obj = await session.get(User, payment.user_id)
     plan_name = plan.name if plan else "?"
     dest_title = (dest.chat_title or dest.destination_type.title()) if dest else "?"
-    method_label = {
-        "manual_usdt": "USDT (TRC20)",
-        "manual_btc": "BTC",
-    }.get(payment.payment_method, payment.payment_method)
 
     admin_text = (
         f"💰 <b>New payment claim</b>\n\n"
@@ -197,7 +203,7 @@ async def receive_tx_hash(
         f"(id <code>{user_obj.telegram_id}</code>)\n"
         f"<b>Plan:</b> {plan_name} — {_fmt_amount(payment.amount_cents, payment.currency)}\n"
         f"<b>Destination:</b> {dest_title} (id {payment.destination_id})\n"
-        f"<b>Method:</b> {method_label}\n"
+        f"<b>Method:</b> {_method_label(payment.payment_method)}\n"
         f"<b>TX hash:</b> <code>{tx_hash}</code>\n\n"
         f"Payment ID: <code>{payment.id}</code>"
     )
@@ -249,6 +255,118 @@ async def _require_admin(call: CallbackQuery, is_admin: bool) -> bool:
     return True
 
 
+async def _render_pending_list(
+    call: CallbackQuery, session: AsyncSession, edit: bool = True
+) -> None:
+    """Shared renderer for the pending payments list."""
+    rows = (await session.execute(
+        select(Payment, Destination, User, SubscriptionPlan)
+        .select_from(Payment)
+        .join(Destination, Destination.id == Payment.destination_id)
+        .join(User, User.id == Payment.user_id)
+        .join(SubscriptionPlan, SubscriptionPlan.id == Payment.plan_id)
+        .where(Payment.status == "awaiting_admin")
+        .order_by(Payment.created_at.desc())
+        .limit(20)
+    )).all()
+
+    if not rows:
+        text = (
+            "💰 <b>PENDING PAYMENTS</b>\n\n"
+            "<i>No payments awaiting confirmation.</i>"
+        )
+        markup = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="⬅️ Back", callback_data="admin:menu"),
+        ]])
+    else:
+        lines = [
+            "💰 <b>PENDING PAYMENTS</b>",
+            f"<i>{len(rows)} awaiting confirmation</i>",
+            "",
+        ]
+        for payment, dest, payer, plan in rows:
+            amount = payment.amount_cents / 100
+            uname = f"@{payer.username}" if payer.username else f"id {payer.telegram_id}"
+            dest_title = dest.chat_title or dest.destination_type.title()
+            lines.append(
+                f"<b>#{payment.id}</b> · {plan.name} · ${amount:.2f}\n"
+                f"  📩 {dest_title} · 👤 {uname}"
+            )
+        text = "\n".join(lines)
+        markup = admin_payments_list_kb([p for p, _, _, _ in rows])
+
+    try:
+        if edit:
+            await call.message.edit_text(text, reply_markup=markup)
+        else:
+            await call.message.answer(text, reply_markup=markup)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
+@router.callback_query(F.data == "admin:payments")
+async def list_pending_payments(
+    call: CallbackQuery, session: AsyncSession, is_admin: bool
+) -> None:
+    if not await _require_admin(call, is_admin):
+        return
+    await call.answer()
+    await _render_pending_list(call, session, edit=True)
+
+
+@router.callback_query(F.data.startswith("admin:pay:view:"))
+async def view_pending_payment(
+    call: CallbackQuery, session: AsyncSession, is_admin: bool
+) -> None:
+    if not await _require_admin(call, is_admin):
+        return
+    payment_id = int(call.data.split(":")[3])
+    payment = await get_payment(session, payment_id)
+    if payment is None or payment.status != "awaiting_admin":
+        await call.answer(
+            "Payment not found or already processed — refreshing list.",
+            show_alert=True,
+        )
+        await _render_pending_list(call, session, edit=True)
+        return
+
+    plan = await session.get(SubscriptionPlan, payment.plan_id)
+    dest = await session.get(Destination, payment.destination_id)
+    payer = await session.get(User, payment.user_id)
+
+    plan_name = plan.name if plan else "?"
+    dest_title = (dest.chat_title or dest.destination_type.title()) if dest else "?"
+    uname = (
+        f"@{payer.username}" if payer and payer.username
+        else f"id {payer.telegram_id if payer else '?'}"
+    )
+    tg_id = payer.telegram_id if payer else "?"
+    amount = payment.amount_cents / 100
+    expires_str = (
+        payment.expires_at.strftime("%d %b %Y %H:%M UTC")
+        if payment.expires_at else "—"
+    )
+
+    text = (
+        f"💰 <b>Payment #{payment.id}</b>\n\n"
+        f"<b>Status:</b> {payment.status}\n"
+        f"<b>User:</b> {uname} (id <code>{tg_id}</code>)\n"
+        f"<b>Plan:</b> {plan_name} — ${amount:.2f} {payment.currency}\n"
+        f"<b>Destination:</b> {dest_title} (id {payment.destination_id})\n"
+        f"<b>Method:</b> {_method_label(payment.payment_method)}\n"
+        f"<b>TX hash:</b> <code>{payment.external_tx_id or '—'}</code>\n"
+        f"<b>Expires:</b> {expires_str}"
+    )
+
+    await call.answer()
+    try:
+        await call.message.edit_text(text, reply_markup=admin_payment_view_kb(payment.id))
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
 @router.callback_query(F.data.startswith("admin:pay:confirm:"))
 async def admin_confirm_payment(
     call: CallbackQuery,
@@ -262,7 +380,11 @@ async def admin_confirm_payment(
     payment_id = int(call.data.split(":")[3])
     payment = await confirm_payment_and_upgrade(session, payment_id, user.id)
     if payment is None:
-        await call.answer("Payment not found or already processed", show_alert=True)
+        await call.answer(
+            "Payment not found or already processed — refreshing list.",
+            show_alert=True,
+        )
+        await _render_pending_list(call, session, edit=True)
         return
     await call.answer("Payment confirmed")
 
@@ -270,9 +392,6 @@ async def admin_confirm_payment(
     target_user = await session.get(User, payment.user_id)
     dest_title = (dest.chat_title or dest.destination_type.title()) if dest else "destination"
 
-    # Total remaining days reflects the stacked paid_until
-    # (any prior remaining time + this plan's duration). For fresh
-    # subscriptions with no prior paid time, this equals plan.duration_days.
     total_days = 0
     expiry_str = "—"
     if dest and dest.paid_until:
@@ -299,7 +418,12 @@ async def admin_confirm_payment(
 
     try:
         await call.message.edit_text(
-            (call.message.html_text or "") + "\n\n✅ <b>Confirmed</b>",
+            f"✅ <b>Payment #{payment.id} confirmed</b>\n\n"
+            f"{dest_title} is now on the 💳 Paid plan.\n"
+            f"Expires: {expiry_str} ({total_days} day(s) left)",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="⬅️ Back to list", callback_data="admin:payments"),
+            ]]),
         )
     except TelegramBadRequest:
         pass
@@ -318,14 +442,18 @@ async def admin_reject_payment(
     payment_id = int(call.data.split(":")[3])
     payment = await get_payment(session, payment_id)
     if payment is None or payment.status != "awaiting_admin":
-        await call.answer("Payment not found or already processed", show_alert=True)
+        await call.answer(
+            "Payment not found or already processed — refreshing list.",
+            show_alert=True,
+        )
+        await _render_pending_list(call, session, edit=True)
         return
 
     await state.set_state(PaymentFlow.awaiting_reject_reason)
     await state.update_data(payment_id=payment_id)
     await call.answer()
     await call.message.answer(
-        "❌ <b>Reject payment</b>\n\n"
+        f"❌ <b>Reject payment #{payment_id}</b>\n\n"
         "Send a reason (will be shown to the user), "
         "or send <code>-</code> for no reason given.",
     )
@@ -371,4 +499,9 @@ async def receive_reject_reason(
                 target_user.telegram_id,
             )
 
-    await message.answer("✅ Payment rejected. User has been notified.")
+    await message.answer(
+        f"✅ Payment #{payment_id} rejected. User has been notified.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="💰 Back to pending list", callback_data="admin:payments"),
+        ]]),
+    )

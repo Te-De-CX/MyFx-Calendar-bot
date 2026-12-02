@@ -45,6 +45,7 @@ def _admin_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💳 Manage Plans", callback_data="admin:plans")],
         [InlineKeyboardButton(text="📝 Ad Content", callback_data="admin:ads")],
+        [InlineKeyboardButton(text="💰 Payments", callback_data="admin:payments")],
     ])
 
 
@@ -204,11 +205,11 @@ def _ads_menu_kb(ps: PlatformSettings | None) -> InlineKeyboardMarkup:
 
 def _ads_menu_text(ps: PlatformSettings | None) -> str:
     if ps is None:
-        return "📝 <b>AD CONTENT</b>\n\n<i>Platform settings row missing (id=1).</I>"
+        return "📝 <b>AD CONTENT</b>\n\n<i>Platform settings row missing (id=1).</i>"
 
     def trunc(s, n=50):
         if not s:
-            return "<i>not set</I>"
+            return "<i>not set</i>"
         return s if len(s) <= n else s[:n] + "…"
 
     return (
@@ -415,7 +416,7 @@ def _plan_detail_text(plan: SubscriptionPlan) -> str:
         f"💰 Price: <b>${price:.2f} {plan.currency}</b>\n"
         f"📊 Display order: {plan.display_order}\n"
         f"📡 Status: <b>{'🟢 active' if plan.is_active else '⚪️ disabled'}</b>\n\n"
-        f"<i>Plan ID: {plan.id}</I>"
+        f"<i>Plan ID: {plan.id}</i>"
     )
 
 
@@ -425,7 +426,6 @@ async def list_plans(
 ) -> None:
     if not await _require_admin(call, is_admin):
         return
-    # Clear any in-flight FSM state (covers the cancel path)
     try:
         await state.clear()
     except Exception:

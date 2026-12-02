@@ -54,7 +54,7 @@ def render_multiselect(spec: MultiSelectSpec, selected: set[str]) -> InlineKeybo
 
 def render_multiselect_text(spec: MultiSelectSpec, selected: set[str]) -> str:
     if not selected:
-        chosen = "<i>nothing selected yet</I>"
+        chosen = "<i>nothing selected yet</i>"
     elif "__all__" in selected:
         chosen = "<b>All</b>"
     else:
@@ -201,4 +201,34 @@ def admin_payment_dm_kb(payment_id: int) -> InlineKeyboardMarkup:
                 callback_data=f"admin:pay:reject:{payment_id}",
             ),
         ],
+    ])
+
+
+# --------------------------------------------------------------- admin: payments
+def admin_payments_list_kb(payments: list) -> InlineKeyboardMarkup:
+    """One button per pending payment. Tapping opens the detail view."""
+    rows = [
+        [InlineKeyboardButton(
+            text=f"💰 #{p.id}",
+            callback_data=f"admin:pay:view:{p.id}",
+        )]
+        for p in payments
+    ]
+    rows.append([InlineKeyboardButton(text="⬅️ Back", callback_data="admin:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_payment_view_kb(payment_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="✅ Confirm",
+                callback_data=f"admin:pay:confirm:{payment_id}",
+            ),
+            InlineKeyboardButton(
+                text="❌ Reject",
+                callback_data=f"admin:pay:reject:{payment_id}",
+            ),
+        ],
+        [InlineKeyboardButton(text="⬅️ Back to list", callback_data="admin:payments")],
     ])

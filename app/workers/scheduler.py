@@ -18,7 +18,8 @@ from app.constants import (
 )
 from app.db.base import SessionFactory
 from app.db.models import (
-    Destination, EconomicEvent, Notification, PlatformSettings, User, UserPreference,
+    Destination, EconomicEvent, Notification, Payment,
+    PlatformSettings, User, UserPreference,
 )
 from app.db.repo import claim_pending_notifications, events_between, get_platform_settings
 from app.keyboards.inline import paid_expiry_kb, trial_grace_kb
@@ -112,6 +113,7 @@ class NotificationScheduler:
         async with SessionFactory() as session:
             self._psettings = await get_platform_settings(session)
             await self._check_subscription_expiry(session, now)
+            await self._expire_stale_payments(session, now)
             await self._materialize_events(session, now)
             await self._materialize_sessions(session, now)
             await self._materialize_summaries(session, now)
@@ -228,7 +230,7 @@ class NotificationScheduler:
             f"• 💳 <b>Subscribe now</b> — ad-free alerts\n"
             f"• 📢 <b>Continue with Free + ad</b> — alerts continue with a small ad\n\n"
             f"<i>If no action is taken, this destination will auto-switch to "
-            f"Free + ad in {grace_h} hours.</I>"
+            f"Free + ad in {grace_h} hours.</i>"
         )
         try:
             await self.bot.send_message(
@@ -249,7 +251,7 @@ class NotificationScheduler:
             f"• 💳 <b>Resubscribe</b> — ad-free alerts\n"
             f"• 📢 <b>Switch to Free + ad</b> — alerts continue with a small ad\n\n"
             f"<i>If no action is taken, this destination will auto-switch to "
-            f"Free + ad in {grace_h} hours.</I>"
+            f"Free + ad in {grace_h} hours.</i>"
         )
         try:
             await self.bot.send_message(
@@ -257,6 +259,38 @@ class NotificationScheduler:
             )
         except Exception:
             log.warning("could not send paid expiry notification to %s", owner.telegram_id)
+
+    async def _expire_stale_payments(self, session, now: datetime) -> None:
+        from app.db.repo import expire_stale_payments
+
+        expired = await expire_stale_payments(session, now)
+        if not expired:
+            return
+
+        for payment in expired:
+            owner = await session.get(User, payment.user_id)
+            if owner is None or owner.is_blocked:
+                continue
+            dest = await session.get(Destination, payment.destination_id)
+            dest_title = (
+                (dest.chat_title or dest.destination_type.title())
+                if dest else "your subscription"
+            )
+            try:
+                await self.bot.send_message(
+                    owner.telegram_id,
+                    f"⏰ <b>Payment expired</b>\n\n"
+                    f"Your pending payment for <b>{dest_title}</b> "
+                    f"was not confirmed within {settings.payment_expiry_hours} hours "
+                    f"and has expired.\n\n"
+                    f"If you still want to subscribe, please try again from "
+                    f"💳 Subscription.",
+                )
+            except Exception:
+                log.warning(
+                    "could not DM user %s about expired payment %s",
+                    owner.telegram_id, payment.id,
+                )
 
     # ------------------------------------------------------------ ads
     def _should_show_ad(self, dest: Destination, ntype: str) -> bool:
@@ -917,7 +951,7 @@ class NotificationScheduler:
 
         lines = [
             "📊 <b>Daily Market Preview</b>",
-            f"<i>{now_local.strftime('%A, %d %b %Y')}</I>",
+            f"<i>{now_local.strftime('%A, %d %b %Y')}</i>",
             "",
             f"📅 <b>{len(all_events)} releases scheduled today</b>",
             f"🔴 {high} high · 🟠 {medium} medium · 🟢 {low} low",
@@ -998,7 +1032,7 @@ class NotificationScheduler:
 
         lines = [
             "📆 <b>Weekly Market Preview</b>",
-            f"<i>Week of {monday.strftime('%d %b')} – {sunday_end.strftime('%d %b %Y')}</I>",
+            f"<i>Week of {monday.strftime('%d %b')} – {sunday_end.strftime('%d %b %Y')}</i>",
             "",
             f"📅 <b>{len(all_events)} releases scheduled this week</b>",
             f"🔴 {high} high · 🟠 {medium} medium · 🟢 {low} low",
