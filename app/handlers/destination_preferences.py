@@ -42,7 +42,7 @@ DEST_SPEC_PREFIX = "dpms"
 
 
 def _spec_for_dest(
-    base_spec: MultiSelectSpec, dest_id: int, spec_key: str
+    base_spec: MultiSelectSpec, dest_id: int, spec_key: str,
 ) -> MultiSelectSpec:
     return replace(
         base_spec,
@@ -81,27 +81,44 @@ def _dest_result_enabled(dest: Destination, prefs: UserPreference) -> bool:
     return bool(val)
 
 
+def _dest_current_mode(dest: Destination, prefs: UserPreference) -> str:
+    return (dest.settings or {}).get("filter_type", prefs.filter_type)
+
+
 def render_custom_menu(
-    dest: Destination, prefs: UserPreference
+    dest: Destination, prefs: UserPreference,
 ) -> tuple[str, InlineKeyboardMarkup]:
     settings = dest.settings or {}
+    filter_type = _dest_current_mode(dest, prefs)
+
+    if filter_type == "currency":
+        mode_icon = "💱"
+        mode_name_upper = "CURRENCIES"
+    else:
+        mode_icon = "📈"
+        mode_name_upper = "INSTRUMENTS"
+
+    mode_badge = (
+        f"╔══════════════════════════╗\n"
+        f"║  {mode_icon} ACTIVE MODE: {mode_name_upper}  ║\n"
+        f"╚══════════════════════════╝"
+    )
 
     impacts = ", ".join(
         k.title() for k in ("high", "medium", "low")
         if k in (settings.get("impacts") or [])
     ) or "—"
 
-    filter_type = settings.get("filter_type", prefs.filter_type)
     if filter_type == "instrument":
-        following = ", ".join(settings.get("instruments") or []) or "—"
-        mode_label = "📈 Instruments"
+        following_items = settings.get("instruments") or []
+        following = ", ".join(following_items) if following_items else "—"
     else:
         currencies = settings.get("currencies") or []
         if "__all__" in currencies:
             following = "All currencies"
         else:
-            following = ", ".join(currencies) or "—"
-        mode_label = "💱 Currency"
+            following_items = [c for c in currencies if c != "__all__"]
+            following = ", ".join(following_items) if following_items else "—"
 
     timings = ", ".join(settings.get("timings") or []) or "—"
     sessions = ", ".join(settings.get("sessions") or []) or "—"
@@ -111,12 +128,12 @@ def render_custom_menu(
 
     text = (
         f"⚙️ <b>Custom filters for {title}</b>\n\n"
+        f"{mode_badge}\n\n"
         f"🎯 <b>Impact</b> · {impacts}\n"
-        f"💱 <b>Following</b> · {following}\n"
+        f"{mode_icon} <b>Following</b> · {following}\n"
         f"⏰ <b>Timings</b> · {timings}\n"
         f"🕐 <b>Sessions</b> · {sessions}\n"
-        f"📢 <b>Results</b> · {result_state}\n"
-        f"📊 <b>Filter Mode</b> · {mode_label}\n\n"
+        f"📢 <b>Results</b> · {result_state}\n\n"
         f"<i>These filters apply only to this destination.</i>"
     )
 
@@ -137,7 +154,9 @@ def render_custom_menu(
             InlineKeyboardButton(text="🔀 Mode", callback_data=f"dpm:mode:{dest.id}"),
         ],
         [
-            InlineKeyboardButton(text="⬅️ Back to destination", callback_data=f"dst:view:{dest.id}"),
+            InlineKeyboardButton(
+                text="⬅️ Back to destination", callback_data=f"dst:view:{dest.id}",
+            ),
         ],
     ])
     return text, kb
@@ -183,15 +202,64 @@ async def open_category(call: CallbackQuery, session: AsyncSession, user: User) 
         await call.answer("Unknown category", show_alert=True)
         return
 
+    prefs = await _load_prefs(session, user)
+    if prefs is None:
+        await call.answer("Preferences not found", show_alert=True)
+        return
+
     spec = _spec_for_dest(base_spec, dest_id, spec_key)
     selected = _selected_for_dest(dest, spec_key)
+    current_mode = _dest_current_mode(dest, prefs)
+
+    from app.handlers.preferences import render_cur_ins_with_mode
+    text, markup = render_cur_ins_with_mode(spec, selected, current_mode, dest_id)
 
     await call.answer()
     try:
-        await call.message.edit_text(
-            render_multiselect_text(spec, selected),
-            reply_markup=render_multiselect(spec, selected),
-        )
+        await call.message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
+@router.callback_query(F.data.startswith("dpm:force_mode:"))
+async def dpm_force_mode(call: CallbackQuery, session: AsyncSession, user: User) -> None:
+    parts = call.data.split(":")
+    if len(parts) != 4:
+        await call.answer("Malformed callback", show_alert=True)
+        return
+    _, _, dest_id_str, target = parts
+    dest_id = int(dest_id_str)
+
+    if target not in ("currency", "instrument"):
+        await call.answer("Invalid mode", show_alert=True)
+        return
+
+    dest = await _owned_dest(session, user, dest_id)
+    if dest is None:
+        await call.answer("Destination not found", show_alert=True)
+        return
+
+    prefs = await _load_prefs(session, user)
+    if prefs is None:
+        await call.answer("Preferences not found", show_alert=True)
+        return
+
+    settings = dict(dest.settings or {})
+    settings["filter_type"] = target
+    dest.settings = settings
+    await session.commit()
+    await call.answer(f"Switched to {target} mode")
+
+    spec_key = "cur" if target == "currency" else "ins"
+    base_spec = SPECS_BY_KEY[spec_key]
+    spec = _spec_for_dest(base_spec, dest_id, spec_key)
+    selected = _selected_for_dest(dest, spec_key)
+
+    from app.handlers.preferences import render_cur_ins_with_mode
+    text, markup = render_cur_ins_with_mode(spec, selected, target, dest_id)
+    try:
+        await call.message.edit_text(text, reply_markup=markup)
     except TelegramBadRequest as exc:
         if "message is not modified" not in str(exc).lower():
             raise
@@ -217,13 +285,16 @@ async def handle_toggle(call: CallbackQuery, session: AsyncSession, user: User) 
         await call.answer("Unknown category", show_alert=True)
         return
 
+    prefs = await _load_prefs(session, user)
+    if prefs is None:
+        await call.answer("Preferences not found", show_alert=True)
+        return
+
     spec = _spec_for_dest(base_spec, dest_id, spec_key)
+    current_mode = _dest_current_mode(dest, prefs)
 
     if value == "__done__":
         await call.answer()
-        prefs = await _load_prefs(session, user)
-        if prefs is None:
-            return
         text, markup = render_custom_menu(dest, prefs)
         try:
             await call.message.edit_text(text, reply_markup=markup)
@@ -251,11 +322,11 @@ async def handle_toggle(call: CallbackQuery, session: AsyncSession, user: User) 
     await session.commit()
 
     await call.answer()
+
+    from app.handlers.preferences import render_cur_ins_with_mode
+    text, markup = render_cur_ins_with_mode(spec, current, current_mode, dest_id)
     try:
-        await call.message.edit_text(
-            render_multiselect_text(spec, current),
-            reply_markup=render_multiselect(spec, current),
-        )
+        await call.message.edit_text(text, reply_markup=markup)
     except TelegramBadRequest as exc:
         if "message is not modified" not in str(exc).lower():
             return
@@ -293,6 +364,7 @@ async def toggle_result(call: CallbackQuery, session: AsyncSession, user: User) 
 
 @router.callback_query(F.data.startswith("dpm:mode:"))
 async def toggle_mode(call: CallbackQuery, session: AsyncSession, user: User) -> None:
+    """Direct toggle (no confirmation — Q4=C applies to destination level)."""
     dest_id = int(call.data.split(":")[2])
     dest = await _owned_dest(session, user, dest_id)
     if dest is None:
@@ -304,7 +376,7 @@ async def toggle_mode(call: CallbackQuery, session: AsyncSession, user: User) ->
         return
 
     settings = dict(dest.settings or {})
-    current_type = settings.get("filter_type", prefs.filter_type)
+    current_type = _dest_current_mode(dest, prefs)
     target = "instrument" if current_type == "currency" else "currency"
 
     if target == "instrument" and not (settings.get("instruments") or []):

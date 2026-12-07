@@ -5,7 +5,9 @@ from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.constants import ALL_CURRENCIES, ALL_INSTRUMENTS, CURRENCY_LABEL, INSTRUMENT_LABEL
+from app.constants import (
+    ALL_CURRENCIES, ALL_INSTRUMENTS, CURRENCY_LABEL, DIVIDER, INSTRUMENT_LABEL,
+)
 from app.db.models import User
 from app.keyboards.inline import (
     MultiSelectSpec, Option, filter_mode_menu, render_multiselect, render_multiselect_text,
@@ -154,11 +156,11 @@ async def handle_multiselect(call: CallbackQuery, session: AsyncSession, user: U
 
     selected = _selected(prefs, field)
     await call.answer()
+
+    from app.handlers.preferences import render_cur_ins_with_mode
+    text, markup = render_cur_ins_with_mode(spec, selected, prefs.filter_type)
     try:
-        await call.message.edit_text(
-            render_multiselect_text(spec, selected),
-            reply_markup=render_multiselect(spec, selected),
-        )
+        await call.message.edit_text(text, reply_markup=markup)
     except TelegramBadRequest as exc:
         if "message is not modified" in str(exc).lower():
             return
@@ -218,8 +220,10 @@ def _selected(prefs, field: str) -> set[str]:
 # ------------------------------------------------------------------ flow
 async def _show(call: CallbackQuery, session, user: User, spec: MultiSelectSpec) -> None:
     selected = _selected(user.preferences, spec.key)
-    text = render_multiselect_text(spec, selected)
-    markup = render_multiselect(spec, selected)
+    from app.handlers.preferences import render_cur_ins_with_mode
+    text, markup = render_cur_ins_with_mode(
+        spec, selected, user.preferences.filter_type,
+    )
     try:
         await call.message.edit_text(text, reply_markup=markup)
     except TelegramBadRequest as exc:
@@ -256,9 +260,21 @@ async def _advance(call: CallbackQuery, session, user: User, field: str) -> None
         user.onboarding_step = "filter_mode"
         await session.commit()
         await call.message.edit_text(
-            "<b>🎯 Personalise your feed</b>\n\n"
-            "Filter by the currencies you trade, or by the instruments you trade. "
-            "You can change this any time.",
+            "🎯 <b>WHAT DO YOU TRADE?</b>\n\n"
+            "To send you relevant alerts, we need to know what "
+            "to watch. Two ways to tell us:\n\n"
+            f"{DIVIDER}\n\n"
+            "💱 <b>CURRENCIES</b>\n"
+            "<i>\"I follow news by currency\"</i>\n"
+            "→ You select USD, EUR, GBP...\n"
+            "→ We alert you to US, Euro, UK economic events\n\n"
+            "📈 <b>INSTRUMENTS</b>\n"
+            "<i>\"I follow specific pairs\"</i>\n"
+            "→ You select XAUUSD, EURUSD...\n"
+            "→ We alert you to anything that moves them\n\n"
+            f"{DIVIDER}\n\n"
+            "💡 Not sure? Pick Currencies — most traders start there.\n"
+            "You can switch anytime without losing selections.",
             reply_markup=filter_mode_menu(),
         )
         return

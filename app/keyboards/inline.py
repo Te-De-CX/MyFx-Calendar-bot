@@ -159,6 +159,22 @@ def paid_expiry_kb(dest_id: int) -> InlineKeyboardMarkup:
     ])
 
 
+# --------------------------------------------------------------- filter mode
+def mode_switch_confirm_kb(target: str) -> InlineKeyboardMarkup:
+    """Confirmation keyboard for switching personal filter mode."""
+    label = "Instrument" if target == "instrument" else "Currency"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=f"✅ Switch to {label} mode",
+            callback_data=f"pref:mode_apply:{target}",
+        )],
+        [InlineKeyboardButton(
+            text="❌ Cancel",
+            callback_data="pref:mode_cancel",
+        )],
+    ])
+
+
 # --------------------------------------------------------------- payments
 def payment_method_picker_kb(dest_id: int, plan_id: int, methods: dict) -> InlineKeyboardMarkup:
     """Method picker for plans with multiple available methods."""
