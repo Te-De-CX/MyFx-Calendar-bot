@@ -221,16 +221,18 @@ class NotificationScheduler:
         if owner is None or owner.is_blocked:
             return
 
-        days = settings.trial_days
         grace_h = settings.trial_grace_hours
         text = (
-            f"⏰ <b>Your {days}-day trial has ended</b>\n\n"
+            f"⏰ <b>Your {settings.trial_days}-day trial has ended</b>\n\n"
             f"<b>{dest.chat_title or dest.destination_type.title()}</b>\n\n"
-            f"Choose how you'd like to continue:\n"
-            f"• 💳 <b>Subscribe now</b> — ad-free alerts\n"
-            f"• 📢 <b>Continue with Free + ad</b> — alerts continue with a small ad\n\n"
-            f"<i>If no action is taken, this destination will auto-switch to "
-            f"Free + ad in {grace_h} hours.</i>"
+            f"⏳ Grace period — {grace_h} hours remaining\n"
+            f"After that, ads begin automatically.\n\n"
+            f"{DIVIDER}\n\n"
+            f"<b>What happens next?</b>\n\n"
+            f"📢 <b>If you do nothing</b>\n"
+            f"   → Alerts continue, ads start appearing\n\n"
+            f"💳 <b>If you subscribe now</b>\n"
+            f"   → Ad-free alerts continue"
         )
         try:
             await self.bot.send_message(
@@ -248,10 +250,10 @@ class NotificationScheduler:
         text = (
             f"⏰ <b>Your subscription has expired</b>\n\n"
             f"<b>{dest.chat_title or dest.destination_type.title()}</b>\n\n"
-            f"• 💳 <b>Resubscribe</b> — ad-free alerts\n"
-            f"• 📢 <b>Switch to Free + ad</b> — alerts continue with a small ad\n\n"
-            f"<i>If no action is taken, this destination will auto-switch to "
-            f"Free + ad in {grace_h} hours.</i>"
+            f"⏳ Grace period — {grace_h} hours remaining\n"
+            f"After that, ads begin automatically.\n\n"
+            f"{DIVIDER}\n\n"
+            f"Choose:"
         )
         try:
             await self.bot.send_message(

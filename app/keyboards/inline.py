@@ -112,30 +112,41 @@ def back(callback: str, label: str = "⬅️ Back") -> InlineKeyboardMarkup:
 
 
 # --------------------------------------------------------------- subscription
-def subscription_status_kb(dest_id: int, tier: str | None) -> InlineKeyboardMarkup:
-    """Buttons for the /subscription status screen — varies by current tier."""
+def subscription_status_kb(
+    dest_id: int, tier: str | None, in_grace: bool = False,
+) -> InlineKeyboardMarkup:
+    """Status screen keyboard — varies by tier.
+
+    in_grace=True applies only when tier='paid' AND paid_until is in the past
+    (paid keeps tier='paid' during grace via the flag pattern). In that state
+    we show Resubscribe + Switch to Free, mirroring the paid-expiry DM.
+    """
     if tier == "trial":
         return InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="💳 Upgrade to Paid", callback_data=f"sub:plans:{dest_id}")],
+            [InlineKeyboardButton(text="💳 Subscribe now", callback_data=f"sub:plans:{dest_id}")],
             [InlineKeyboardButton(text="📢 Switch to Free + ad", callback_data=f"sub:free_ad:{dest_id}")],
             [InlineKeyboardButton(text="⬅️ Back", callback_data=f"dst:view:{dest_id}")],
         ])
     if tier == "trial_grace":
         return InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="📢 Continue with Free + ad", callback_data=f"sub:grace_continue:{dest_id}")],
-            [InlineKeyboardButton(text="💳 Subscribe now", callback_data=f"sub:grace_subscribe:{dest_id}")],
+            [InlineKeyboardButton(text="💳 Subscribe — keep ad-free", callback_data=f"sub:grace_subscribe:{dest_id}")],
+            [InlineKeyboardButton(text="📢 Switch to Free + ad now", callback_data=f"sub:grace_continue:{dest_id}")],
             [InlineKeyboardButton(text="⬅️ Back", callback_data=f"dst:view:{dest_id}")],
         ])
     if tier == "paid":
-        # No downgrade button while paid — user paid for the time, they
-        # can't self-downgrade mid-term. Auto-downgrade happens at paid_until.
+        if in_grace:
+            return InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="💳 Resubscribe", callback_data=f"sub:plans:{dest_id}")],
+                [InlineKeyboardButton(text="📢 Switch to Free + ad", callback_data=f"sub:free_ad:{dest_id}")],
+                [InlineKeyboardButton(text="⬅️ Back", callback_data=f"dst:view:{dest_id}")],
+            ])
         return InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="💳 Extend", callback_data=f"sub:plans:{dest_id}")],
+            [InlineKeyboardButton(text="💳 Extend subscription", callback_data=f"sub:plans:{dest_id}")],
             [InlineKeyboardButton(text="⬅️ Back", callback_data=f"dst:view:{dest_id}")],
         ])
     if tier in ("free_ad", "expired"):
         return InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="💳 Subscribe to remove ads", callback_data=f"sub:plans:{dest_id}")],
+            [InlineKeyboardButton(text="💳 Upgrade now", callback_data=f"sub:plans:{dest_id}")],
             [InlineKeyboardButton(text="⬅️ Back", callback_data=f"dst:view:{dest_id}")],
         ])
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -144,15 +155,15 @@ def subscription_status_kb(dest_id: int, tier: str | None) -> InlineKeyboardMark
 
 
 def trial_grace_kb(dest_id: int) -> InlineKeyboardMarkup:
-    """Template C — shown by scheduler when trial expires."""
+    """Shown by scheduler when trial expires (Card 3 DM)."""
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📢 Continue with Free + ad", callback_data=f"sub:grace_continue:{dest_id}")],
-        [InlineKeyboardButton(text="💳 Subscribe now", callback_data=f"sub:grace_subscribe:{dest_id}")],
+        [InlineKeyboardButton(text="💳 Subscribe — keep ad-free", callback_data=f"sub:grace_subscribe:{dest_id}")],
+        [InlineKeyboardButton(text="📢 Switch to Free + ad now", callback_data=f"sub:grace_continue:{dest_id}")],
     ])
 
 
 def paid_expiry_kb(dest_id: int) -> InlineKeyboardMarkup:
-    """Shown by scheduler when paid subscription expires."""
+    """Shown by scheduler when paid subscription expires (Card 5 DM)."""
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💳 Resubscribe", callback_data=f"sub:plans:{dest_id}")],
         [InlineKeyboardButton(text="📢 Switch to Free + ad", callback_data=f"sub:free_ad:{dest_id}")],
