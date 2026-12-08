@@ -50,14 +50,18 @@ def _render_mode_aware_text(spec, selected, current_mode):
             "<i>Tap to toggle. Changes apply immediately.</i>"
         )
     else:
+        # other_mode = the mode the user is currently in (what alerts filter by).
+        # this_mode_plural = the screen the user is viewing (what's NOT active).
+        # this_mode_singular = for the "Switch to X mode" CTA sentence.
         other_mode = "instruments" if target_mode == "currency" else "currencies"
         other_mode_label = "📈 Instrument" if target_mode == "currency" else "💱 Currency"
-        this_mode_label = "instrument" if target_mode == "currency" else "currency"
+        this_mode_plural = "instruments" if target_mode == "instrument" else "currencies"
+        this_mode_singular = target_mode
         banner = (
             f"⚠️ <b>INACTIVE</b> — Not used for alerts\n\n"
             f"You're in {other_mode_label} mode. These are saved, but your "
-            f"alerts currently filter by {other_mode}, not {this_mode_label}.\n\n"
-            f"Switch to {this_mode_label} mode to activate these."
+            f"alerts currently filter by {other_mode}, not {this_mode_plural}.\n\n"
+            f"Switch to {this_mode_singular} mode to activate these."
         )
 
     return f"<b>{spec.title}</b>\n\n{banner}\n\n{DIVIDER}\n\n{chosen_line}"
