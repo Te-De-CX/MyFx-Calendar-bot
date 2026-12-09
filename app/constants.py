@@ -108,13 +108,14 @@ class BTN:
     SETTINGS = "⚙️ Settings"
     HELP = "❓ Help"
     DASHBOARD = "🏠 Dashboard"
+    SUBSCRIPTION = "💳 Subscription"
     ADMIN = "🛠 Admin"
 
 
 MAIN_MENU_TEXTS = {
     BTN.TODAY, BTN.TOMORROW, BTN.WEEK, BTN.ALERTS, BTN.SESSIONS,
     BTN.DESTINATIONS, BTN.PREFERENCES, BTN.SETTINGS, BTN.HELP,
-    BTN.DASHBOARD, BTN.ADMIN,
+    BTN.DASHBOARD, BTN.SUBSCRIPTION, BTN.ADMIN,
 }
 
 DISCLAIMER = "⚠️ <i>Informational market context — not financial advice.</i>"

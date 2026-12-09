@@ -113,45 +113,75 @@ def back(callback: str, label: str = "⬅️ Back") -> InlineKeyboardMarkup:
 
 # --------------------------------------------------------------- subscription
 def subscription_status_kb(
-    dest_id: int, tier: str | None, in_grace: bool = False,
+    dest_id: int,
+    tier: str | None,
+    in_grace: bool = False,
+    from_overview: bool = False,
 ) -> InlineKeyboardMarkup:
     """Status screen keyboard — varies by tier.
 
     in_grace=True applies only when tier='paid' AND paid_until is in the past
     (paid keeps tier='paid' during grace via the flag pattern). In that state
     we show Resubscribe + Switch to Free, mirroring the paid-expiry DM.
+
+    from_overview=True means the status screen was entered from the
+    subscription overview (`sub:view:{id}:o`); Back returns there instead of
+    the destination detail.
     """
+    back_cb = "sub:overview" if from_overview else f"dst:view:{dest_id}"
+
     if tier == "trial":
         return InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💳 Subscribe now", callback_data=f"sub:plans:{dest_id}")],
             [InlineKeyboardButton(text="📢 Switch to Free + ad", callback_data=f"sub:free_ad:{dest_id}")],
-            [InlineKeyboardButton(text="⬅️ Back", callback_data=f"dst:view:{dest_id}")],
+            [InlineKeyboardButton(text="⬅️ Back", callback_data=back_cb)],
         ])
     if tier == "trial_grace":
         return InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💳 Subscribe — keep ad-free", callback_data=f"sub:grace_subscribe:{dest_id}")],
             [InlineKeyboardButton(text="📢 Switch to Free + ad now", callback_data=f"sub:grace_continue:{dest_id}")],
-            [InlineKeyboardButton(text="⬅️ Back", callback_data=f"dst:view:{dest_id}")],
+            [InlineKeyboardButton(text="⬅️ Back", callback_data=back_cb)],
         ])
     if tier == "paid":
         if in_grace:
             return InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="💳 Resubscribe", callback_data=f"sub:plans:{dest_id}")],
                 [InlineKeyboardButton(text="📢 Switch to Free + ad", callback_data=f"sub:free_ad:{dest_id}")],
-                [InlineKeyboardButton(text="⬅️ Back", callback_data=f"dst:view:{dest_id}")],
+                [InlineKeyboardButton(text="⬅️ Back", callback_data=back_cb)],
             ])
         return InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💳 Extend subscription", callback_data=f"sub:plans:{dest_id}")],
-            [InlineKeyboardButton(text="⬅️ Back", callback_data=f"dst:view:{dest_id}")],
+            [InlineKeyboardButton(text="⬅️ Back", callback_data=back_cb)],
         ])
     if tier in ("free_ad", "expired"):
         return InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="💳 Upgrade now", callback_data=f"sub:plans:{dest_id}")],
-            [InlineKeyboardButton(text="⬅️ Back", callback_data=f"dst:view:{dest_id}")],
+            [InlineKeyboardButton(text="⬅️ Back", callback_data=back_cb)],
         ])
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⬅️ Back", callback_data=f"dst:view:{dest_id}")],
+        [InlineKeyboardButton(text="⬅️ Back", callback_data=back_cb)],
     ])
+
+
+def subscription_overview_kb(
+    destinations: list[tuple[int, str, str]],
+) -> InlineKeyboardMarkup:
+    """Overview keyboard: one button per eligible destination + Add.
+
+    destinations: list of (dest_id, label_with_emoji, name_only).
+    """
+    rows = [
+        [InlineKeyboardButton(
+            text=label,
+            callback_data=f"sub:view:{dest_id}:o",
+        )]
+        for dest_id, label, _name in destinations
+    ]
+    rows.append([InlineKeyboardButton(
+        text="➕ Add destination",
+        callback_data="dst:add",
+    )])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def trial_grace_kb(dest_id: int) -> InlineKeyboardMarkup:

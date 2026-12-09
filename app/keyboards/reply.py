@@ -15,7 +15,8 @@ CHAT_PICKER_REQUEST_ID = 1
 
 def main_menu(*, is_admin: bool = False) -> ReplyKeyboardMarkup:
     """Persistent dashboard. Layout is deliberate: calendar row, then
-    monitoring row, then configuration row, then utility row."""
+    monitoring row, then configuration row, then utility row, then
+    subscription (and admin slot for admins)."""
     rows = [
         [KeyboardButton(text=BTN.TODAY), KeyboardButton(text=BTN.TOMORROW), KeyboardButton(text=BTN.WEEK)],
         [KeyboardButton(text=BTN.ALERTS), KeyboardButton(text=BTN.SESSIONS)],
@@ -23,7 +24,9 @@ def main_menu(*, is_admin: bool = False) -> ReplyKeyboardMarkup:
         [KeyboardButton(text=BTN.SETTINGS), KeyboardButton(text=BTN.HELP)],
     ]
     if is_admin:
-        rows.append([KeyboardButton(text="🛠 Admin")])
+        rows.append([KeyboardButton(text=BTN.ADMIN), KeyboardButton(text=BTN.SUBSCRIPTION)])
+    else:
+        rows.append([KeyboardButton(text=BTN.SUBSCRIPTION)])
 
     return ReplyKeyboardMarkup(
         keyboard=rows,
