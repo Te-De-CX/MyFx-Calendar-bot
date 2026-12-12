@@ -13,6 +13,7 @@ from app.handlers import (
 )
 from app.middlewares.context import ContextMiddleware
 from app.middlewares.logging import LoggingMiddleware
+from app.middlewares.private_only import PrivateOnlyMiddleware
 
 log = logging.getLogger(__name__)
 
@@ -32,11 +33,22 @@ async def _on_error(event: ErrorEvent) -> bool:
 def build_dispatcher() -> Dispatcher:
     dp = Dispatcher()
 
+    private_only = PrivateOnlyMiddleware()
     context = ContextMiddleware()
     logging_mw = LoggingMiddleware()
-    for observer in (dp.message, dp.callback_query, dp.my_chat_member):
+
+    # Message + CallbackQuery: drop everything from non-private chats.
+    # private_only runs first so blocked updates never create user rows
+    # or trigger handlers.
+    for observer in (dp.message, dp.callback_query):
+        observer.middleware(private_only)
         observer.middleware(context)
         observer.middleware(logging_mw)
+
+    # my_chat_member: bot add/remove in groups must still be processed.
+    # No private_only here — that observer only sees bot-membership events.
+    dp.my_chat_member.middleware(context)
+    dp.my_chat_member.middleware(logging_mw)
 
     dp.errors.register(_on_error)
 

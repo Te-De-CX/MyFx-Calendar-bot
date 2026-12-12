@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.constants import BTN
+from app.constants import BTN, DIVIDER
 from app.db.models import Destination, User, UserPreference
 from app.keyboards.inline import (
     add_destination_deeplink_menu, back, destinations_menu,
@@ -49,7 +49,8 @@ def _title(dest: Destination) -> str:
     return f"{icon} {dest.chat_title or dest.destination_type}"
 
 
-def _format_personal_summary(prefs: UserPreference) -> str:
+def _format_personal_summary_full(prefs: UserPreference, user: User) -> str:
+    """Full 7-line personal filter summary (mirrors 📊 Preferences home)."""
     impacts = ", ".join(
         k.title() for k, a in (
             ("high", "high_impact"), ("medium", "medium_impact"), ("low", "low_impact"),
@@ -57,19 +58,36 @@ def _format_personal_summary(prefs: UserPreference) -> str:
     ) or "—"
 
     if prefs.filter_type == "instrument":
-        following = ", ".join(prefs.instruments or []) or "—"
+        mode_icon = "📈"
+        items = list(prefs.instruments or [])
+        follow_count = f" ({len(items)})" if items else ""
+        follow_str = ", ".join(items) if items else "—"
     else:
-        if "__all__" in (prefs.currencies or []):
-            following = "All currencies"
+        mode_icon = "💱"
+        currencies = prefs.currencies or []
+        if "__all__" in currencies:
+            follow_count = ""
+            follow_str = "All currencies"
         else:
-            following = ", ".join(prefs.currencies or []) or "—"
+            items = [c for c in currencies if c != "__all__"]
+            follow_count = f" ({len(items)})" if items else ""
+            follow_str = ", ".join(items) if items else "—"
 
     timings = ", ".join(prefs.enabled_timings) or "—"
+    sessions = ", ".join(prefs.enabled_sessions) or "—"
+    summaries = ", ".join(
+        {"daily": "Daily", "weekly": "Weekly"}[s] for s in prefs.enabled_summaries
+    ) or "—"
+    result_state = "Enabled" if prefs.alert_result else "Disabled"
 
     return (
-        f"🎯 <b>{impacts}</b> impact\n"
-        f"💱 <b>{following}</b>\n"
-        f"⏰ <b>{timings}</b>"
+        f"🎯 <b>Impact</b> · {impacts}\n"
+        f"{mode_icon} <b>Following</b>{follow_count} · {follow_str}\n"
+        f"⏰ <b>Alert timings</b> · {timings}\n"
+        f"🕐 <b>Sessions</b> · {sessions}\n"
+        f"📢 <b>Result alerts</b> · {result_state}\n"
+        f"📅 <b>Summaries</b> · {summaries}\n"
+        f"🌍 <b>Timezone</b> · {user.timezone}"
     )
 
 
@@ -587,34 +605,41 @@ async def on_bot_added(event: ChatMemberUpdated, session: AsyncSession, bot: Bot
     if prefs is None:
         return
 
-    # T2-B prompt
-    prompt_text = (
-        f"✅ <b>Destination connected</b>\n\n"
-        f"{_title(dest)}\n\n"
-        f"Your personal filters currently:\n\n"
-        f"{_format_personal_summary(prefs)}\n\n"
-        f"How should alerts work in this destination?"
+    # -------------------------------------------------------- merged prompt (T2 template)
+    dest_title = dest.chat_title or dest.destination_type.title()
+    trial_started = (
+        dest.subscription_tier == "trial" and dest.trial_expires_at is not None
     )
 
+    lines: list[str] = []
+
+    if trial_started:
+        lines.append(f"🎁 <b>{dest_title} connected — free trial started!</b>")
+        lines.append("")
+        lines.append(f"Alerts flow here ad-free for {settings.trial_days} days.")
+        lines.append("After: 💳 Paid (ad-free) or 📢 Free + ad.")
+        lines.append("Manage in 💳 Subscription anytime.")
+    else:
+        lines.append(f"✅ <b>{dest_title} connected</b>")
+
+    lines.append("")
+    lines.append(DIVIDER)
+    lines.append("")
+    lines.append("📋 <b>Personal filters that will apply:</b>")
+    lines.append("")
+    lines.append(_format_personal_summary_full(prefs, owner))
+    lines.append("")
+    lines.append(DIVIDER)
+    lines.append("")
+    lines.append("Choose how alerts should work here:")
+
+    prompt_text = "\n".join(lines)
+
     try:
-        await bot.send_message(owner.telegram_id, prompt_text, reply_markup=_t2b_prompt_kb(dest.id))
+        await bot.send_message(
+            owner.telegram_id,
+            prompt_text,
+            reply_markup=_t2b_prompt_kb(dest.id),
+        )
     except Exception:
         log.warning("could not notify owner %s about new destination", owner.telegram_id)
-
-    # Trial info — only if this destination started a trial
-    if dest.subscription_tier == "trial" and dest.trial_expires_at:
-        days = settings.trial_days
-        try:
-            await bot.send_message(
-                owner.telegram_id,
-                f"🎁 <b>{days}-day free trial started!</b>\n\n"
-                f"Alerts will flow to <b>{dest.chat_title or dest.destination_type.title()}</b> "
-                f"for the next {days} days, ad-free.\n\n"
-                f"After the trial, you can choose:\n"
-                f"• 💳 Paid (ad-free)\n"
-                f"• 📢 Free + ad\n\n"
-                f"<i>You can manage your subscription anytime from "
-                f"📩 Destinations → this destination → 💳 Subscription.</i>",
-            )
-        except Exception:
-            log.warning("could not send trial notification to %s", owner.telegram_id)
