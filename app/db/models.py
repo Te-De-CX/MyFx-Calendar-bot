@@ -67,7 +67,9 @@ class UserPreference(Base, TimestampMixin):
     alert_5m: Mapped[bool] = mapped_column(Boolean, default=False)
     alert_release: Mapped[bool] = mapped_column(Boolean, default=True)
 
-    alert_result: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    # Default OFF — new users must opt in during onboarding.
+    # Existing rows keep whatever value they have (no migration touches them).
+    alert_result: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     session_sydney: Mapped[bool] = mapped_column(Boolean, default=False)
     session_tokyo: Mapped[bool] = mapped_column(Boolean, default=False)

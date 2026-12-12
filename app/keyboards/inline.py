@@ -118,16 +118,6 @@ def subscription_status_kb(
     in_grace: bool = False,
     from_overview: bool = False,
 ) -> InlineKeyboardMarkup:
-    """Status screen keyboard — varies by tier.
-
-    in_grace=True applies only when tier='paid' AND paid_until is in the past
-    (paid keeps tier='paid' during grace via the flag pattern). In that state
-    we show Resubscribe + Switch to Free, mirroring the paid-expiry DM.
-
-    from_overview=True means the status screen was entered from the
-    subscription overview (`sub:view:{id}:o`); Back returns there instead of
-    the destination detail.
-    """
     back_cb = "sub:overview" if from_overview else f"dst:view:{dest_id}"
 
     if tier == "trial":
@@ -166,10 +156,6 @@ def subscription_status_kb(
 def subscription_overview_kb(
     destinations: list[tuple[int, str, str]],
 ) -> InlineKeyboardMarkup:
-    """Overview keyboard: one button per eligible destination + Add.
-
-    destinations: list of (dest_id, label_with_emoji, name_only).
-    """
     rows = [
         [InlineKeyboardButton(
             text=label,
@@ -185,7 +171,6 @@ def subscription_overview_kb(
 
 
 def trial_grace_kb(dest_id: int) -> InlineKeyboardMarkup:
-    """Shown by scheduler when trial expires (Card 3 DM)."""
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💳 Subscribe — keep ad-free", callback_data=f"sub:grace_subscribe:{dest_id}")],
         [InlineKeyboardButton(text="📢 Switch to Free + ad now", callback_data=f"sub:grace_continue:{dest_id}")],
@@ -193,7 +178,6 @@ def trial_grace_kb(dest_id: int) -> InlineKeyboardMarkup:
 
 
 def paid_expiry_kb(dest_id: int) -> InlineKeyboardMarkup:
-    """Shown by scheduler when paid subscription expires (Card 5 DM)."""
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💳 Resubscribe", callback_data=f"sub:plans:{dest_id}")],
         [InlineKeyboardButton(text="📢 Switch to Free + ad", callback_data=f"sub:free_ad:{dest_id}")],
@@ -202,7 +186,6 @@ def paid_expiry_kb(dest_id: int) -> InlineKeyboardMarkup:
 
 # --------------------------------------------------------------- filter mode
 def mode_switch_confirm_kb(target: str) -> InlineKeyboardMarkup:
-    """Confirmation keyboard for switching personal filter mode."""
     label = "Instrument" if target == "instrument" else "Currency"
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
@@ -216,9 +199,52 @@ def mode_switch_confirm_kb(target: str) -> InlineKeyboardMarkup:
     ])
 
 
+# --------------------------------------------------------------- onboarding: result + timezone
+def result_notifications_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Enable", callback_data="onb:result:enable"),
+            InlineKeyboardButton(text="▫️ Skip for now", callback_data="onb:result:skip"),
+        ],
+    ])
+
+
+def timezone_popular_kb(current_tz: str) -> InlineKeyboardMarkup:
+    from app.constants import TIMEZONE_PRESETS
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for i in range(0, len(TIMEZONE_PRESETS), 2):
+        pair = TIMEZONE_PRESETS[i:i + 2]
+        rows.append([
+            InlineKeyboardButton(
+                text=label,
+                callback_data=f"onb:tz:set:{iana}",
+            )
+            for iana, label in pair
+        ])
+    rows.append([InlineKeyboardButton(
+        text="🔍 Type my timezone",
+        callback_data="onb:tz:type",
+    )])
+    keep_label = f"✅ Keep current ({current_tz})" if current_tz else "✅ Keep current"
+    rows.append([InlineKeyboardButton(
+        text=keep_label,
+        callback_data="onb:tz:keep",
+    )])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def timezone_type_back_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="⬅️ Back to popular list",
+            callback_data="onb:tz:back",
+        ),
+    ]])
+
+
 # --------------------------------------------------------------- payments
 def payment_method_picker_kb(dest_id: int, plan_id: int, methods: dict) -> InlineKeyboardMarkup:
-    """Method picker for plans with multiple available methods."""
     rows = [
         [InlineKeyboardButton(
             text=method.display_name,
@@ -263,7 +289,6 @@ def admin_payment_dm_kb(payment_id: int) -> InlineKeyboardMarkup:
 
 # --------------------------------------------------------------- admin: payments
 def admin_payments_list_kb(payments: list) -> InlineKeyboardMarkup:
-    """One button per pending payment. Tapping opens the detail view."""
     rows = [
         [InlineKeyboardButton(
             text=f"💰 #{p.id}",

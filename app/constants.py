@@ -93,6 +93,22 @@ INSTRUMENT_PRIORITY = [
     "USDCHF", "SPX500", "ETHUSD",
 ]
 
+# ---------------------------------------------------------------- timezones
+# Shared preset list — used by both onboarding and ⚙️ Settings.
+# Order matters — rendered 2 per row on both screens.
+TIMEZONE_PRESETS: list[tuple[str, str]] = [
+    ("Africa/Lagos",           "🇳🇬 Lagos"),
+    ("Europe/London",          "🇬🇧 London"),
+    ("America/New_York",       "🇺🇸 New York"),
+    ("Asia/Dubai",             "🇦🇪 Dubai"),
+    ("Asia/Tokyo",             "🇯🇵 Tokyo"),
+    ("Europe/Berlin",          "🇩🇪 Berlin"),
+    ("Australia/Sydney",       "🇦🇺 Sydney"),
+    ("Africa/Johannesburg",    "🇿🇦 Johannesburg"),
+    ("Asia/Kolkata",           "🇮🇳 Mumbai"),
+    ("America/Toronto",        "🇨🇦 Toronto"),
+]
+
 # ---------------------------------------------------------------- channel gate
 VERIFY_BUTTON_LABEL = "✅ Verify"
 

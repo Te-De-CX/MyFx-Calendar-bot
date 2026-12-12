@@ -1,8 +1,13 @@
 import logging
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
-from aiogram.types import CallbackQuery, Message
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.constants import (
@@ -11,11 +16,17 @@ from app.constants import (
 from app.db.models import User
 from app.keyboards.inline import (
     MultiSelectSpec, Option, filter_mode_menu, render_multiselect, render_multiselect_text,
+    result_notifications_kb, timezone_popular_kb, timezone_type_back_kb,
 )
 from app.keyboards.reply import main_menu
 
 log = logging.getLogger(__name__)
 router = Router(name="onboarding")
+
+
+class OnbForm(StatesGroup):
+    typing_timezone = State()
+
 
 # ------------------------------------------------------------------ specs
 IMPACT_SPEC = MultiSelectSpec(
@@ -134,7 +145,7 @@ async def choose_filter_mode(call: CallbackQuery, session: AsyncSession, user: U
     await _show(call, session, user, spec)
 
 
-# ------------------------------------------------------------------ engine
+# ------------------------------------------------------------------ multiselect engine
 @router.callback_query(F.data.startswith("ms:"))
 async def handle_multiselect(call: CallbackQuery, session: AsyncSession, user: User) -> None:
     _, field, value = call.data.split(":", 2)
@@ -233,6 +244,15 @@ async def _show(call: CallbackQuery, session, user: User, spec: MultiSelectSpec)
         await call.message.answer(text, reply_markup=markup)
 
 
+async def _show_via_message(message: Message, user: User, spec: MultiSelectSpec) -> None:
+    selected = _selected(user.preferences, spec.key)
+    from app.handlers.preferences import render_cur_ins_with_mode
+    text, markup = render_cur_ins_with_mode(
+        spec, selected, user.preferences.filter_type,
+    )
+    await message.answer(text, reply_markup=markup)
+
+
 async def _advance(call: CallbackQuery, session, user: User, field: str) -> None:
     prefs = user.preferences
 
@@ -292,9 +312,9 @@ async def _advance(call: CallbackQuery, session, user: User, field: str) -> None
         return
 
     if field == "ses":
-        user.onboarding_step = "sum"
+        user.onboarding_step = "result"
         await session.commit()
-        await _show(call, session, user, SUMMARY_SPEC)
+        await _show_result_notifications(call, session, user)
         return
 
     if field == "sum":
@@ -330,7 +350,148 @@ async def _finish(call: CallbackQuery, session, user: User) -> None:
     await show_gate_screen(call.message, user)
 
 
+# ------------------------------------------------------------------ result notifications step
+async def _show_result_notifications(
+    call: CallbackQuery, session, user: User,
+) -> None:
+    text = (
+        "📢 <b>RESULT NOTIFICATIONS</b>\n\n"
+        "Receive the actual number — i.e. the result of that "
+        "news event — after it releases?\n\n"
+        "For example: <i>\"CAD CPI m/m — Actual: 0.3%\"</i>\n\n"
+        "You can change this anytime in 📊 Preferences."
+    )
+    try:
+        await call.message.edit_text(text, reply_markup=result_notifications_kb())
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
+@router.callback_query(F.data.startswith("onb:result:"))
+async def result_choice(
+    call: CallbackQuery, session: AsyncSession, user: User,
+) -> None:
+    choice = call.data.split(":")[2]
+    if choice not in ("enable", "skip"):
+        await call.answer("Unknown choice", show_alert=True)
+        return
+
+    user.preferences.alert_result = (choice == "enable")
+    user.onboarding_step = "tz"
+    await session.commit()
+    await call.answer()
+    await _show_timezone(call, session, user)
+
+
+# ------------------------------------------------------------------ timezone step
+async def _show_timezone(
+    call: CallbackQuery, session, user: User,
+) -> None:
+    text = (
+        "🌍 <b>YOUR TIMEZONE</b>\n\n"
+        "All times in alerts, calendar, and summaries will be "
+        "shown in your local timezone.\n\n"
+        f"Current timezone: <code>{user.timezone}</code>\n\n"
+        f"{DIVIDER}\n\n"
+        "Pick from popular choices, or type any IANA timezone:"
+    )
+    try:
+        await call.message.edit_text(
+            text, reply_markup=timezone_popular_kb(user.timezone),
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return
+        raise
+
+
+@router.callback_query(F.data.startswith("onb:tz:set:"))
+async def tz_preset_choice(
+    call: CallbackQuery, session: AsyncSession, user: User, state: FSMContext,
+) -> None:
+    await state.clear()
+    iana = call.data.split(":", 3)[3]
+    try:
+        ZoneInfo(iana)
+    except (ZoneInfoNotFoundError, ValueError):
+        await call.answer("Invalid timezone preset", show_alert=True)
+        return
+
+    user.timezone = iana
+    user.onboarding_step = "sum"
+    await session.commit()
+    await call.answer(f"Set to {iana}")
+    await _show(call, session, user, SUMMARY_SPEC)
+
+
+@router.callback_query(F.data == "onb:tz:keep")
+async def tz_keep(
+    call: CallbackQuery, session: AsyncSession, user: User, state: FSMContext,
+) -> None:
+    await state.clear()
+    user.onboarding_step = "sum"
+    await session.commit()
+    await call.answer()
+    await _show(call, session, user, SUMMARY_SPEC)
+
+
+@router.callback_query(F.data == "onb:tz:type")
+async def tz_type_start(
+    call: CallbackQuery, user: User, state: FSMContext,
+) -> None:
+    await state.set_state(OnbForm.typing_timezone)
+    await call.answer()
+    try:
+        await call.message.edit_text(
+            "🌍 <b>TYPE YOUR TIMEZONE</b>\n\n"
+            "Send a valid IANA timezone name. Examples:\n"
+            "• <code>Africa/Lagos</code>\n"
+            "• <code>Europe/London</code>\n"
+            "• <code>America/New_York</code>\n\n"
+            "Or tap below to pick from the popular list.",
+            reply_markup=timezone_type_back_kb(),
+        )
+    except TelegramBadRequest:
+        pass
+
+
+@router.callback_query(F.data == "onb:tz:back")
+async def tz_back(
+    call: CallbackQuery, session: AsyncSession, user: User, state: FSMContext,
+) -> None:
+    await state.clear()
+    await call.answer()
+    await _show_timezone(call, session, user)
+
+
+@router.message(OnbForm.typing_timezone)
+async def tz_type_received(
+    message: Message, session: AsyncSession, user: User, state: FSMContext,
+) -> None:
+    tz_input = (message.text or "").strip()
+    try:
+        ZoneInfo(tz_input)
+    except (ZoneInfoNotFoundError, ValueError):
+        await message.answer(
+            f"❌ <code>{tz_input or '(empty)'}</code> isn't a valid timezone.\n\n"
+            f"Try again (e.g. <code>Africa/Lagos</code>), or tap below to pick from the list.",
+            reply_markup=timezone_type_back_kb(),
+        )
+        return
+
+    await state.clear()
+    user.timezone = tz_input
+    user.onboarding_step = "sum"
+    await session.commit()
+    await message.answer(f"✅ Timezone set to <code>{tz_input}</code>")
+    await _show_via_message(message, user, SUMMARY_SPEC)
+
+
 # ------------------------------------------------------------------ guard
 @router.message(F.text == "✖️ Cancel")
-async def cancel(message: Message, session: AsyncSession, user: User) -> None:
-    await message.answer("Cancelled.", reply_markup=main_menu())
+async def cancel(
+    message: Message, session: AsyncSession, user: User, state: FSMContext, is_admin: bool,
+) -> None:
+    await state.clear()
+    await message.answer("Cancelled.", reply_markup=main_menu(is_admin=is_admin))
